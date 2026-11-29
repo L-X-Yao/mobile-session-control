@@ -398,6 +398,7 @@ export async function runService(config) {
                     });
                 },
                 registerManagedTask: (binding) => relay.registerManagedTask(binding),
+                appendEvent: (sessionId, event) => relay.appendManagedEvent(sessionId, event),
                 scanMs: 2000,
                 onLog: (message) => log(`managed: ${message}`),
             });

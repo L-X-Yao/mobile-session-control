@@ -1,6 +1,8 @@
 // Managed-task registry: reconcile task roots, native background sessions and
 // relay sessions. The service owns this loop; the CLI only starts task roots.
+import crypto from 'node:crypto';
 import fs from 'node:fs';
+import path from 'node:path';
 import { listTaskRoots, setRelayBinding, writeTask } from './task-root.mjs';
 import { listBackgroundAgents, selectAgent } from './native-bg.mjs';
 
@@ -20,6 +22,7 @@ export class ManagedRegistry {
         registerManagedTask,
         fetchImpl = globalThis.fetch,
         listAgents = listBackgroundAgents,
+        appendEvent = null,
         scanMs = 2000,
         staleStartMs = 30000,
         onLog = () => {},
@@ -43,6 +46,8 @@ export class ManagedRegistry {
         this.registerManagedTask = registerManagedTask;
         this.fetchImpl = fetchImpl;
         this.listAgents = listAgents;
+        this.appendEvent = appendEvent;
+        this.transcripts = new Map();
         this.scanMs = scanMs;
         this.staleStartMs = staleStartMs;
         this.onLog = onLog;
@@ -134,7 +139,82 @@ export class ManagedRegistry {
             }
         }
         if (changed) writeTask(paths.taskFile, next, this.now());
-        return { task: next, paths, hookToken, changed };
+        return { task: next, paths, hookToken, env, changed };
+    }
+
+    transcriptPath(task, env) {
+        if (!env?.CLAUDE_CONFIG_DIR || !task.native?.sessionId) return null;
+        const projectDir = task.cwd.replace(/[^A-Za-z0-9_-]/g, '-');
+        return path.join(
+            env.CLAUDE_CONFIG_DIR,
+            'projects',
+            projectDir,
+            `${task.native.sessionId}.jsonl`,
+        );
+    }
+
+    ingestTranscript(task, env) {
+        if (!this.appendEvent || !task.relay?.sessionId) return;
+        const file = this.transcriptPath(task, env);
+        if (!file) return;
+        let stat;
+        try {
+            stat = fs.statSync(file);
+        } catch {
+            return;
+        }
+        let state = this.transcripts.get(task.taskId);
+        if (!state || state.file !== file) {
+            state = { file, offset: 0, pending: '', line: 0 };
+            this.transcripts.set(task.taskId, state);
+        }
+        if (stat.size < state.offset) {
+            state.offset = 0;
+            state.pending = '';
+            state.line = 0;
+        }
+        if (stat.size === state.offset) return;
+        const length = Math.min(stat.size - state.offset, 1024 * 1024);
+        const buffer = Buffer.alloc(length);
+        let read = 0;
+        const fd = fs.openSync(file, 'r');
+        try {
+            read = fs.readSync(fd, buffer, 0, length, state.offset);
+        } finally {
+            fs.closeSync(fd);
+        }
+        state.offset += read;
+        const parts = (state.pending + buffer.subarray(0, read).toString('utf8')).split('\n');
+        state.pending = parts.pop() ?? '';
+        for (const line of parts) {
+            const lineNumber = state.line;
+            state.line += 1;
+            if (!line.trim()) continue;
+            let obj;
+            try { obj = JSON.parse(line); } catch { continue; }
+            const eventId = `tr-${crypto.createHash('sha256')
+                .update(`${task.taskId}:${lineNumber}:${line}`)
+                .digest('hex').slice(0, 32)}`;
+            try {
+                if (obj.type === 'assistant' && Array.isArray(obj.message?.content)) {
+                    const text = obj.message.content
+                        .filter((part) => part?.type === 'text' && typeof part.text === 'string')
+                        .map((part) => part.text)
+                        .join('\n');
+                    if (text.length > 0) {
+                        this.appendEvent(task.relay.sessionId, {
+                            type: 'assistant-message', content: text, eventId,
+                        });
+                    }
+                } else if (obj.type === 'system' && obj.subtype === 'turn_duration') {
+                    this.appendEvent(task.relay.sessionId, {
+                        type: 'turn-end', status: 'completed', eventId,
+                    });
+                }
+            } catch (error) {
+                this.onLog(`managed transcript ${task.taskId}: ${error.code || error.message}`);
+            }
+        }
     }
 
     async scan() {
@@ -151,6 +231,7 @@ export class ManagedRegistry {
                         reconciled.task.relay = relay;
                         this.onLog(`managed task ${reconciled.task.taskId} bound to ${relay.sessionId}`);
                     }
+                    this.ingestTranscript(reconciled.task, reconciled.env);
                     results.push({
                         task: reconciled.task,
                         paths: reconciled.paths,

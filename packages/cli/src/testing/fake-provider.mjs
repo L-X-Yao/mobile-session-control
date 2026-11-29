@@ -75,6 +75,7 @@ export async function createFakeProvider({
     marker = 'FAKE-OK',
     mode = 'normal',
     toolUse = null,
+    toolUseMinToolCount = 0,
     holdTimeoutMs = 30000,
 } = {}) {
     const requests = [];
@@ -137,6 +138,7 @@ export async function createFakeProvider({
         record.toolCallCount = Array.isArray(body.tools) ? body.tools.length : 0;
         record.mode = req.headers['x-fake-mode'] || body.fake_mode || mode;
         const useTool = isAnthropic && toolUse && record.mode === 'normal'
+            && record.toolCallCount >= toolUseMinToolCount
             && !hasToolResult(body.messages);
         record.toolUse = Boolean(useTool);
 

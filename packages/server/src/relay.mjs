@@ -1349,6 +1349,38 @@ export async function createRelay({
         return seq;
     }
 
+    function appendManagedEvent(sessionId, body) {
+        const session = sessions.get(sessionId);
+        if (!session || session.closedAt) return null;
+        if (!body || (body.type !== 'assistant-message' && body.type !== 'turn-end')) {
+            return null;
+        }
+        if (body.eventId !== undefined && session.eventsById.has(body.eventId)) {
+            return { seq: session.eventsById.get(body.eventId), duplicate: true };
+        }
+        const event = { seq: session.nextEventSeq, at: new Date().toISOString(), type: body.type };
+        if (body.type === 'assistant-message') {
+            if (typeof body.content !== 'string' || body.content.length === 0
+                || body.content.length > 100000) return null;
+            event.content = body.content;
+        }
+        if (body.type === 'turn-end') {
+            if (!TURN_STATUSES.has(body.status)) return null;
+            event.status = body.status;
+            if (body.error !== undefined) event.error = String(body.error).slice(0, 200);
+            session.pendingPermission = null;
+            session.pendingKind = null;
+        }
+        session.nextEventSeq += 1;
+        if (body.eventId !== undefined) session.eventsById.set(body.eventId, event.seq);
+        session.events.push(event);
+        if (maxEventsPerSession > 0 && session.events.length > maxEventsPerSession) {
+            session.events.splice(0, session.events.length - maxEventsPerSession);
+        }
+        schedulePersist();
+        return { seq: event.seq };
+    }
+
     function clearManagedApproval(requestId) {
         const session = [...sessions.values()].find(
             (candidate) => candidate.pendingPermission === requestId,
@@ -1382,6 +1414,7 @@ export async function createRelay({
         get providerCatalog() { return normalizeProviderCatalog(providerSource()); },
         sessions,
         registerManagedTask,
+        appendManagedEvent,
         stateFile,
         get pairingConsumed() { return pairingConsumed; },
         get persistError() { return lastPersistError; },

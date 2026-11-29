@@ -36,6 +36,7 @@
     "scenario": "node scripts/scenario.mjs",
     "bench": "node scripts/bench.mjs",
     "e2e:web": "node scripts/e2e-web.mjs",
+    "managed:e2e": "node scripts/managed-e2e.mjs",
     "release:artifacts": "node scripts/release-artifacts.mjs",
     "test:soak": "node scripts/soak.mjs",
     "backup:state": "node scripts/backup-state.mjs",
