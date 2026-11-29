@@ -1801,6 +1801,8 @@ export async function createRelay({
 
     function buildInbox() {
         const items = [];
+        const terminalCutoff = Date.now() - 24 * 60 * 60 * 1000;
+        const terminalLimit = 20;
         for (const session of sessions.values()) {
             if (session.kind !== 'managed' || session.closedAt) continue;
             const pending = session.events.find((event) => (
@@ -1840,7 +1842,11 @@ export async function createRelay({
                 }
                 terminal.set(statusEvent.requestId, statusEvent);
             }
-            for (const [requestId, statusEvent] of terminal) {
+            const retained = [...terminal.entries()]
+                .filter(([, event]) => Date.parse(event.at) >= terminalCutoff)
+                .sort((a, b) => b[1].seq - a[1].seq)
+                .slice(0, terminalLimit);
+            for (const [requestId, statusEvent] of retained) {
                 if (pending && pending.requestId === requestId) continue;
                 const kind = statusEvent.kind === 'question' ? 'question' : 'approval';
                 items.push({
@@ -1863,7 +1869,7 @@ export async function createRelay({
                         decision: statusEvent.decision || null,
                     },
                     allowedActions: [],
-                    dedupeKey: `request:${requestId}:${statusEvent.status}`,
+                    dedupeKey: `request:${requestId}`,
                 });
             }
             const lastTurn = [...session.events].reverse().find((event) => event.type === 'turn-end');

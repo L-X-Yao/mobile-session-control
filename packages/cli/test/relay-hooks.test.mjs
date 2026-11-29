@@ -528,6 +528,7 @@ test('managed commands require the envelope and expose command-status', async (t
     assert.equal(item.status, 'consumed');
     assert.equal(item.eventId.startsWith('evt-'), true);
     assert.deepEqual(item.allowedActions, []);
+    assert.equal(item.dedupeKey, `request:${created.body.requestId}`);
 });
 
 test('hook inbox lists pending requests for the local CLI', async (t) => {

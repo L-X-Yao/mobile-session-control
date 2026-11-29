@@ -253,6 +253,11 @@ test('Bash medium is deny-by-default and task-scoped', () => {
         'wc --files0-from=/tmp/outside-list',
         'ls --color=auto',
         'head -n 10 file',
+        'git show HEAD:../../.ssh/id_ed25519',
+        'git diff HEAD:../outside.txt',
+        'git show v1.0:../../etc/passwd',
+        'git log HEAD:../../../etc/passwd',
+        'git show ../outside.txt',
     ];
     for (const command of high) {
         assert.equal(classifyRisk({ tool: 'Bash', action: { command }, cwd }), 'high', command);

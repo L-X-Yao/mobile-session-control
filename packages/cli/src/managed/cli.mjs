@@ -19,6 +19,7 @@ import {
 } from './task-root.mjs';
 import {
     assertClaudeCapabilities,
+    listBackgroundAgents,
     startManagedTask,
     stopManagedTask,
     attachArgs,
@@ -172,6 +173,24 @@ function commandStart(stateHome, options) {
             fail('unsupported_claude_version');
         }
         throw error;
+    }
+    if (options.resume) {
+        const resumeEnv = {
+            HOME: process.env.HOME,
+            PATH: process.env.PATH || '/usr/local/bin:/usr/bin:/bin',
+            TMPDIR: process.env.TMPDIR || os.tmpdir(),
+            CLAUDE_CONFIG_DIR: managedConfigDir(stateHome, profile.id),
+        };
+        let agents;
+        try {
+            agents = listBackgroundAgents({ claudePath, env: resumeEnv, cwd });
+        } catch {
+            fail('MSC_RESUME_CHECK_FAILED');
+        }
+        if (agents.some((agent) => agent.kind === 'background'
+            && agent.sessionId === options.resume && agent.status === 'busy')) {
+            fail('MSC_RESUME_SESSION_RUNNING');
+        }
     }
     const name = options.name || newTaskName();
     const taskId = newTaskId();

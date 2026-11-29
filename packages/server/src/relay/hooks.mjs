@@ -167,6 +167,13 @@ function classifyBash(command, cwd) {
         const sub = tokens[1];
         if (!GIT_READ.has(sub)) return 'high';
         if (!optionsInside(name, tokens)) return 'high';
+        // Git resolves `<rev>:<path>` from the repository root, so a lexical
+        // cwd check cannot prove containment. Reject rev:path and parent
+        // traversal tokens outright.
+        for (const token of tokens.slice(2)) {
+            if (token.startsWith('-')) continue;
+            if (token.includes(':') || token.includes('..')) return 'high';
+        }
         return allPathsInside(cwd, tokens, 2) ? 'medium' : 'high';
     }
     if (WRITE_BASH.has(name)) {
