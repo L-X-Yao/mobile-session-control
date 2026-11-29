@@ -881,6 +881,10 @@ export async function createRelay({
                         sendJson(res, 409, { error: 'session_closed' });
                         return;
                     }
+                    if (session.pendingPermission !== null) {
+                        sendJson(res, 409, { error: 'permission_already_pending' });
+                        return;
+                    }
                     const request = hookStore.createRequest({ token: hookToken, ...body });
                     appendManagedApproval(request);
                     sendJson(res, 201, request);

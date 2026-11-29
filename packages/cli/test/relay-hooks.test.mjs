@@ -855,6 +855,43 @@ test('managed API: client token, inbox and control', async (t) => {
     assert.ok(controlEvents.body.events.some((event) => event.type === 'command-status'
         && event.commandId === controlCommand.commandId && event.status === 'executed'));
 
+    const blockedSecond = await json(`${relay.url}/v1/hooks/requests`, {
+        method: 'POST',
+        headers: {
+            authorization: `Bearer ${hookToken}`,
+            'content-type': 'application/json',
+        },
+        body: JSON.stringify(hookBody(sessionId, {
+            action: { file_path: path.join(cwd, 'blocked.txt') },
+            toolUseId: 'toolu_blocked',
+            nonce: 'u'.repeat(16),
+        })),
+    });
+    assert.equal(blockedSecond.status, 409);
+    assert.equal(blockedSecond.body.error, 'permission_already_pending');
+
+    const firstDecision = await json(
+        `${relay.url}/v1/hooks/requests/${created.body.requestId}/decision`,
+        {
+            method: 'POST',
+            headers: {
+                authorization: `Bearer ${hookToken}`,
+                'content-type': 'application/json',
+            },
+            body: JSON.stringify({
+                nonce: 's'.repeat(16),
+                actionFingerprint: created.body.actionFingerprint,
+                decision: 'allow_once',
+            }),
+        },
+    );
+    assert.equal(firstDecision.status, 200);
+    const firstPoll = await json(
+        `${relay.url}/v1/hooks/requests/${created.body.requestId}?nonce=${'s'.repeat(16)}`,
+        { headers: { authorization: `Bearer ${hookToken}` } },
+    );
+    assert.equal(firstPoll.status, 200);
+
     const second = await json(`${relay.url}/v1/hooks/requests`, {
         method: 'POST',
         headers: {
