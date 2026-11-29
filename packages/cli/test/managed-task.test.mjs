@@ -218,6 +218,30 @@ test('startManagedTask builds the expected command and parses the id', () => {
     assert.equal(calls[0].options.cwd, '/tmp/work');
 });
 
+test('startManagedTask passes an explicit resume session', () => {
+    const calls = [];
+    const run = (claudePath, args, options) => {
+        calls.push({ args, options });
+        return { status: 0, stdout: 'backgrounded · deadbeef · msc-test\n', stderr: '' };
+    };
+    startManagedTask({
+        claudePath: process.execPath,
+        env: {},
+        cwd: '/tmp/work',
+        name: 'msc-test',
+        model: 'm',
+        settingsPath: '/tmp/settings.json',
+        resumeSessionId: '11111111-2222-4333-8444-555555555555',
+        run,
+    });
+    assert.deepEqual(calls[0].args.slice(0, 8), [
+        '--bg', '--name', 'msc-test', '--model', 'm',
+        '--permission-mode', 'manual', '--settings',
+    ]);
+    assert.equal(calls[0].args[9], '--resume');
+    assert.equal(calls[0].args[10], '11111111-2222-4333-8444-555555555555');
+});
+
 test('stopManagedTask rejects a bad short id and reports a failed stop', () => {
     assert.throws(() => stopManagedTask({
         claudePath: '/usr/bin/claude',

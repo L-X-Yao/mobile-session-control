@@ -98,6 +98,7 @@ export function startManagedTask({
     model,
     settingsPath,
     prompt,
+    resumeSessionId = null,
     run = defaultRun,
     timeout = 45000,
 }) {
@@ -114,6 +115,12 @@ export function startManagedTask({
         '--permission-mode', 'manual',
         '--settings', settingsPath,
     ];
+    if (resumeSessionId !== null && resumeSessionId !== undefined) {
+        if (typeof resumeSessionId !== 'string' || resumeSessionId.length === 0) {
+            fail('RESUME_SESSION_INVALID');
+        }
+        args.push('--resume', resumeSessionId);
+    }
     if (typeof prompt === 'string' && prompt.length > 0) args.push(prompt);
     const result = run(claudePath, args, { env, cwd, timeout });
     if (result.status !== 0) {

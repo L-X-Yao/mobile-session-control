@@ -4,6 +4,7 @@
 // to these methods. Hook tokens are stored as hashes, decisions are single-use,
 // and no path auto-approves on timeout.
 import crypto from 'node:crypto';
+import fs from 'node:fs';
 import path from 'node:path';
 
 export const DEFAULT_TTL_MS = 15 * 60 * 1000;
@@ -41,10 +42,26 @@ export function actionFingerprint({ sessionId, toolUseId, tool, action, nonce })
     return `sha256:${crypto.createHash('sha256').update(material, 'utf8').digest('hex')}`;
 }
 
+function realPath(target) {
+    let current = target;
+    const suffix = [];
+    while (true) {
+        try {
+            const resolved = fs.realpathSync(current);
+            return path.join(resolved, ...suffix.reverse());
+        } catch {
+            const parent = path.dirname(current);
+            if (parent === current) return target;
+            suffix.push(path.basename(current));
+            current = parent;
+        }
+    }
+}
+
 function pathInside(cwd, candidate) {
     if (typeof candidate !== 'string' || candidate.length === 0) return false;
-    const root = path.resolve(cwd);
-    const target = path.resolve(cwd, candidate);
+    const root = realPath(path.resolve(cwd));
+    const target = realPath(path.resolve(cwd, candidate));
     const relative = path.relative(root, target);
     return relative === '' || (!relative.startsWith('..') && !path.isAbsolute(relative));
 }
@@ -91,10 +108,37 @@ function tokenizeBash(command) {
     return tokens;
 }
 
+const SAFE_OPTIONS = {
+    ls: /^-[alhrtS1]+$/,
+    cat: /^-[nbsAvET]+$/,
+    wc: /^-[lwc]+$/,
+    grep: /^-[nivclwEFrR]+$/,
+    rg: /^-[nivclwFS]+$/,
+};
+const SAFE_GIT_OPTIONS = new Set([
+    '--stat', '--oneline', '--porcelain', '--short', '--name-only',
+    '--name-status', '--no-color', '--no-ext-diff', '--no-textconv', '--',
+]);
+
 function allPathsInside(cwd, tokens, start = 0) {
     for (const token of tokens.slice(start)) {
         if (token.startsWith('-')) continue;
         if (!pathInside(cwd, token)) return false;
+    }
+    return true;
+}
+
+function optionsInside(name, tokens) {
+    for (const token of tokens.slice(1)) {
+        if (!token.startsWith('-')) continue;
+        if (name === 'git') {
+            if (/^-\d+$/.test(token)) continue;
+            if (SAFE_GIT_OPTIONS.has(token)) continue;
+            if (/^--(?:format|pretty)=/.test(token)) continue;
+            return false;
+        }
+        const pattern = SAFE_OPTIONS[name];
+        if (!pattern || !pattern.test(token)) return false;
     }
     return true;
 }
@@ -116,16 +160,13 @@ function classifyBash(command, cwd) {
         return tokens.length === 1 ? 'medium' : 'high';
     }
     if (READ_ONLY_BASH.has(name)) {
-        return allPathsInside(cwd, tokens, 1) ? 'medium' : 'high';
+        return optionsInside(name, tokens) && allPathsInside(cwd, tokens, 1)
+            ? 'medium' : 'high';
     }
     if (name === 'git') {
         const sub = tokens[1];
         if (!GIT_READ.has(sub)) return 'high';
-        const unsafeGit = tokens.some((token) => token === '-C' || token === '--git-dir'
-            || token === '--work-tree' || token === '-o' || token.startsWith('--output')
-            || token === '--ext-diff' || token === '--textconv'
-            || token === '--no-textconv' || token === '-c' || token === '--config-env');
-        if (unsafeGit) return 'high';
+        if (!optionsInside(name, tokens)) return 'high';
         return allPathsInside(cwd, tokens, 2) ? 'medium' : 'high';
     }
     if (WRITE_BASH.has(name)) {
@@ -481,6 +522,18 @@ export class HookStore {
 
     listEvents() {
         return this.events.slice();
+    }
+
+    burstState(sessionId) {
+        const burst = this.bursts.get(sessionId);
+        if (!burst) return { approvalBurstFrozen: false, until: null };
+        const frozen = burst.count > this.burstLimit;
+        return {
+            approvalBurstFrozen: frozen,
+            until: frozen
+                ? new Date(burst.start + this.burstWindowMs).toISOString()
+                : null,
+        };
     }
 
     serialize() {

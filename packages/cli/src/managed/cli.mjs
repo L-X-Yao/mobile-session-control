@@ -194,10 +194,11 @@ function commandStart(stateHome, options) {
             model,
             settingsPath: paths.hookSettings,
             prompt: options.prompt,
+            resumeSessionId: options.resume || null,
         });
         task.native = {
             shortId: started.shortId,
-            sessionId: null,
+            sessionId: options.resume || null,
             pid: null,
         };
         task.state = 'starting';
@@ -229,6 +230,77 @@ function commandList(stateHome, options) {
         return;
     }
     for (const task of tasks) printTask(task);
+}
+
+async function hookInbox(item) {
+    const url = item.task?.relay?.url;
+    if (typeof url !== 'string') return [];
+    const response = await fetch(`${url}/v1/hooks/inbox`, {
+        headers: { authorization: `Bearer ${item.hookToken}` },
+    });
+    if (!response.ok) return [];
+    const body = await response.json().catch(() => null);
+    return Array.isArray(body?.requests) ? body.requests : [];
+}
+
+async function commandInbox(stateHome, options) {
+    const rows = [];
+    for (const item of listTaskRoots(stateHome)) {
+        for (const request of await hookInbox(item)) {
+            rows.push({
+                taskId: item.task.taskId,
+                name: item.task.name,
+                requestId: request.requestId,
+                risk: request.risk,
+                tool: request.tool,
+                detail: request.action?.command || request.tool,
+                expiresAt: request.expiresAt,
+                allowedActions: request.allowedActions,
+            });
+        }
+    }
+    if (options.json) {
+        process.stdout.write(`${JSON.stringify({ requests: rows })}\n`);
+        return;
+    }
+    for (const row of rows) {
+        process.stdout.write(
+            `${row.requestId} ${row.risk} ${row.tool} ${row.name} ${row.expiresAt}\n`,
+        );
+    }
+}
+
+async function commandDecide(stateHome, positional) {
+    const requestId = positional[0];
+    const decision = positional[1];
+    if (!requestId || (decision !== 'allow' && decision !== 'deny')) {
+        fail('MSC_DECIDE_USAGE');
+    }
+    for (const item of listTaskRoots(stateHome)) {
+        const request = (await hookInbox(item)).find((entry) => entry.requestId === requestId);
+        if (!request) continue;
+        const url = item.task.relay.url;
+        const response = await fetch(
+            `${url}/v1/hooks/requests/${encodeURIComponent(requestId)}/decision`,
+            {
+                method: 'POST',
+                headers: {
+                    authorization: `Bearer ${item.hookToken}`,
+                    'content-type': 'application/json',
+                },
+                body: JSON.stringify({
+                    nonce: request.nonce,
+                    actionFingerprint: request.actionFingerprint,
+                    decision: decision === 'allow' ? 'allow_once' : 'deny',
+                }),
+            },
+        );
+        const body = await response.json().catch(() => null);
+        if (!response.ok) fail(`MSC_DECISION_FAILED_${response.status}`);
+        process.stdout.write(`${JSON.stringify(body)}\n`);
+        return;
+    }
+    fail('MSC_REQUEST_NOT_FOUND');
 }
 
 function commandStop(stateHome, options, positional) {
@@ -287,12 +359,14 @@ async function commandAttach(stateHome, positional) {
 }
 
 function usage() {
-    process.stdout.write(`msc <start|trust|list|stop|attach> [options]
+    process.stdout.write(`msc <start|trust|list|inbox|decide|stop|attach> [options]
 
 start   --profiles <file> --profile <id> [--model <model>] [--name <name>]
-        [--cwd <path>] [--prompt <text>]
+        [--cwd <path>] [--resume <sessionId>] [--prompt <text>]
 trust   --profiles <file> --profile <id> [--cwd <path>]
 list    [--json]
+inbox   [--json]
+decide  <requestId> <allow|deny>
 stop    <taskId|name>
 attach  <taskId|name>
 
@@ -312,6 +386,8 @@ async function main() {
     if (command === 'start') return commandStart(stateHome, options);
     if (command === 'trust') return commandTrust(stateHome, options);
     if (command === 'list') return commandList(stateHome, options);
+    if (command === 'inbox') return commandInbox(stateHome, options);
+    if (command === 'decide') return commandDecide(stateHome, positional);
     if (command === 'stop') return commandStop(stateHome, options, positional);
     if (command === 'attach') return commandAttach(stateHome, positional);
     fail('MSC_COMMAND_INVALID');

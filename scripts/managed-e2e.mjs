@@ -2,6 +2,7 @@
 // Offline managed-task end to end: real Claude Code background session, fake
 // loopback provider, relay hook decision, phone-style allow, Stop.
 // No real provider, credential, phone, ADB or deployment.
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -187,16 +188,24 @@ async function main() {
         console.log('request', approval.requestId, approval.risk, approval.allowedActions);
         const command = QUESTION_MODE
             ? {
+                commandId: `cmd_${crypto.randomUUID()}`,
                 type: 'question-answer',
-                requestId: approval.requestId,
-                answers: { 'Pick one': 'A' },
+                relaySessionId: sessionId,
+                payload: {
+                    requestId: approval.requestId,
+                    answers: { 'Pick one': 'A' },
+                },
             }
             : {
+                commandId: `cmd_${crypto.randomUUID()}`,
                 type: 'permission-decision',
-                requestId: approval.requestId,
-                nonce: approval.nonce,
-                actionFingerprint: approval.actionFingerprint,
-                decision: 'allow',
+                relaySessionId: sessionId,
+                payload: {
+                    requestId: approval.requestId,
+                    nonce: approval.nonce,
+                    actionFingerprint: approval.actionFingerprint,
+                    decision: 'allow',
+                },
             };
         const decided = await json(`${relay.url}/v1/sessions/${sessionId}/commands`, {
             method: 'POST',
@@ -206,7 +215,7 @@ async function main() {
             },
             body: JSON.stringify(command),
         });
-        if (decided.status !== 201) throw new Error(`decision ${decided.status} ${JSON.stringify(decided.body)}`);
+        if (decided.status !== 202) throw new Error(`decision ${decided.status} ${JSON.stringify(decided.body)}`);
         if (!QUESTION_MODE) await waitFor('tool target', async () => fs.existsSync(target));
         await waitFor('turn end', async () => {
             const events = await json(`${relay.url}/v1/sessions/${sessionId}/events?after=0`, {
@@ -223,11 +232,14 @@ async function main() {
                     'content-type': 'application/json',
                 },
                 body: JSON.stringify({
-                    content: 'E2E-MSG',
+                    commandId: `cmd_${crypto.randomUUID()}`,
+                    type: 'message',
+                    relaySessionId: sessionId,
+                    payload: { content: 'E2E-MSG' },
                     expectedRevision: relay.sessions.get(sessionId).controlRevision,
                 }),
             });
-            if (message.status !== 201) throw new Error(`message ${message.status}`);
+            if (message.status !== 202) throw new Error(`message ${message.status}`);
             await waitFor('second turn end', async () => {
                 const events = await json(`${relay.url}/v1/sessions/${sessionId}/events?after=0`, {
                     headers: { authorization: `Bearer ${clientToken}` },

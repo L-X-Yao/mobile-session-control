@@ -100,6 +100,31 @@ test('control characters cannot drive the attach TUI', async (t) => {
     assert.deepEqual(child.stdin.written, ['run [2Jnow please\r', 'yes no\r']);
 });
 
+test('a failed Stop is not acknowledged and can be retried', async (t) => {
+    const input = {
+        current: {
+            messages: [],
+            commands: [{ seq: 1, type: 'stop' }],
+            messageSeq: 0,
+            commandSeq: 1,
+        },
+    };
+    let attempts = 0;
+    const { bridge, acked } = makeBridge(t, input, {
+        stopTask: () => {
+            attempts += 1;
+            const error = new Error('STOP_FAILED');
+            error.code = 'STOP_FAILED';
+            throw error;
+        },
+    });
+    await bridge.pump(TASK, {});
+    assert.equal(attempts, 1);
+    assert.equal(acked(), null);
+    await bridge.pump(TASK, {});
+    assert.equal(attempts, 2);
+});
+
 test('empty input does not spawn an attach client', async (t) => {
     const input = {
         current: { messages: [], commands: [], messageSeq: 0, commandSeq: 0 },

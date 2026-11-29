@@ -12,6 +12,23 @@ async function json(url, options = {}) {
     return { status: response.status, body };
 }
 
+let commandSeq = 0;
+
+function nextCommandId() {
+    commandSeq += 1;
+    return `cmd_test_${commandSeq}`;
+}
+
+function envelope(sessionId, type, payload = {}, extra = {}) {
+    return {
+        commandId: nextCommandId(),
+        type,
+        relaySessionId: sessionId,
+        payload,
+        ...extra,
+    };
+}
+
 async function setup(t) {
     const relay = await createRelay({ port: 0 });
     t.after(() => relay.close());
@@ -87,7 +104,12 @@ test('device revocation clears closed-session tokens across restart', async (t) 
         relay.registerManagedTask({
             sessionId: created.body.sessionId, taskId, hookToken, cwd,
         });
-        return { ...created.body, taskId, hookToken };
+        return {
+            ...created.body,
+            taskId,
+            hookToken,
+            workerToken: relay.sessions.get(created.body.sessionId).workerToken,
+        };
     };
     const active = await createManaged('a');
     const closed = await createManaged('b');
@@ -123,6 +145,10 @@ test('device revocation clears closed-session tokens across restart', async (t) 
         });
         assert.equal(old.status, 401);
     }
+    const closedWorker = await json(`${relay.url}/v1/sessions/${closed.sessionId}/events?after=0`, {
+        headers: { authorization: `Bearer ${closed.workerToken}` },
+    });
+    assert.equal(closedWorker.status, 401);
     const hook = await json(`${relay.url}/v1/hooks/requests`, {
         method: 'POST',
         headers: {
@@ -179,15 +205,14 @@ test('managed hook request, phone allow and consumed poll', async (t) => {
             authorization: `Bearer ${clientToken}`,
             'content-type': 'application/json',
         },
-        body: JSON.stringify({
-            type: 'permission-decision',
+        body: JSON.stringify(envelope(sessionId, 'permission-decision', {
             requestId: created.body.requestId,
             nonce: 'n'.repeat(16),
             actionFingerprint: created.body.actionFingerprint,
             decision: 'allow',
-        }),
+        })),
     });
-    assert.equal(decided.status, 201);
+    assert.equal(decided.status, 202);
 
     const consumed = await json(
         `${relay.url}/v1/hooks/requests/${created.body.requestId}?nonce=${'n'.repeat(16)}`,
@@ -254,13 +279,12 @@ test('managed AskUserQuestion is answered over the command stream', async (t) =>
             authorization: `Bearer ${clientToken}`,
             'content-type': 'application/json',
         },
-        body: JSON.stringify({
-            type: 'question-answer',
+        body: JSON.stringify(envelope(sessionId, 'question-answer', {
             requestId: created.body.requestId,
             answers: { 'Pick one': 'A' },
-        }),
+        })),
     });
-    assert.equal(answered.status, 201);
+    assert.equal(answered.status, 202);
     const consumed = await json(
         `${relay.url}/v1/hooks/requests/${created.body.requestId}?nonce=${'q'.repeat(16)}`,
         { headers: { authorization: `Bearer ${hookToken}` } },
@@ -268,6 +292,61 @@ test('managed AskUserQuestion is answered over the command stream', async (t) =>
     assert.equal(consumed.status, 200);
     assert.equal(consumed.body.decision, 'answer');
     assert.deepEqual(consumed.body.answers, { 'Pick one': 'A' });
+});
+
+test('an invalid question answer does not consume the request', async (t) => {
+    const { relay, sessionId, clientToken, hookToken } = await setup(t);
+    const created = await json(`${relay.url}/v1/hooks/requests`, {
+        method: 'POST',
+        headers: {
+            authorization: `Bearer ${hookToken}`,
+            'content-type': 'application/json',
+        },
+        body: JSON.stringify(hookBody(sessionId, {
+            tool: 'AskUserQuestion',
+            toolUseId: 'toolu_question_invalid',
+            action: {
+                questions: [{
+                    question: 'Pick one',
+                    options: [{ label: 'A' }, { label: 'B' }],
+                    multiSelect: false,
+                }],
+            },
+            nonce: 'z'.repeat(16),
+        })),
+    });
+    assert.equal(created.status, 201);
+    const invalid = await json(`${relay.url}/v1/sessions/${sessionId}/commands`, {
+        method: 'POST',
+        headers: {
+            authorization: `Bearer ${clientToken}`,
+            'content-type': 'application/json',
+        },
+        body: JSON.stringify(envelope(sessionId, 'question-answer', {
+            requestId: created.body.requestId,
+            answers: { 'Pick one': 'INVALID' },
+        })),
+    });
+    assert.equal(invalid.status, 400);
+    assert.equal(invalid.body.error, 'invalid_command_answers');
+    const stillPending = await json(
+        `${relay.url}/v1/hooks/requests/${created.body.requestId}?nonce=${'z'.repeat(16)}`,
+        { headers: { authorization: `Bearer ${hookToken}` } },
+    );
+    assert.equal(stillPending.status, 202);
+    assert.equal(stillPending.body.status, 'pending');
+    const valid = await json(`${relay.url}/v1/sessions/${sessionId}/commands`, {
+        method: 'POST',
+        headers: {
+            authorization: `Bearer ${clientToken}`,
+            'content-type': 'application/json',
+        },
+        body: JSON.stringify(envelope(sessionId, 'question-answer', {
+            requestId: created.body.requestId,
+            answers: { 'Pick one': 'A' },
+        })),
+    });
+    assert.equal(valid.status, 202);
 });
 
 test('commands and messages deduplicate by commandId', async (t) => {
@@ -283,14 +362,12 @@ test('commands and messages deduplicate by commandId', async (t) => {
             nonce: 'd'.repeat(16),
         })),
     });
-    const decision = {
-        commandId: 'cmd-decision-1',
-        type: 'permission-decision',
+    const decision = envelope(sessionId, 'permission-decision', {
         requestId: created.body.requestId,
         nonce: 'd'.repeat(16),
         actionFingerprint: created.body.actionFingerprint,
         decision: 'allow',
-    };
+    }, { commandId: 'cmd-decision-1' });
     const first = await json(`${relay.url}/v1/sessions/${sessionId}/commands`, {
         method: 'POST',
         headers: {
@@ -299,7 +376,7 @@ test('commands and messages deduplicate by commandId', async (t) => {
         },
         body: JSON.stringify(decision),
     });
-    assert.equal(first.status, 201);
+    assert.equal(first.status, 202);
     const duplicate = await json(`${relay.url}/v1/sessions/${sessionId}/commands`, {
         method: 'POST',
         headers: {
@@ -316,16 +393,18 @@ test('commands and messages deduplicate by commandId', async (t) => {
             authorization: `Bearer ${clientToken}`,
             'content-type': 'application/json',
         },
-        body: JSON.stringify({ ...decision, decision: 'deny' }),
+        body: JSON.stringify({
+            ...decision,
+            payload: { ...decision.payload, decision: 'deny' },
+        }),
     });
     assert.equal(conflict.status, 409);
     assert.equal(conflict.body.error, 'command_id_conflict');
 
-    const message = {
+    const message = envelope(sessionId, 'message', { content: 'hello' }, {
         commandId: 'cmd-message-1',
-        content: 'hello',
         expectedRevision: relay.sessions.get(sessionId).controlRevision,
-    };
+    });
     const messageFirst = await json(`${relay.url}/v1/sessions/${sessionId}/messages`, {
         method: 'POST',
         headers: {
@@ -334,7 +413,7 @@ test('commands and messages deduplicate by commandId', async (t) => {
         },
         body: JSON.stringify(message),
     });
-    assert.equal(messageFirst.status, 201);
+    assert.equal(messageFirst.status, 202);
     const messageDuplicate = await json(`${relay.url}/v1/sessions/${sessionId}/messages`, {
         method: 'POST',
         headers: {
@@ -351,9 +430,228 @@ test('commands and messages deduplicate by commandId', async (t) => {
             authorization: `Bearer ${clientToken}`,
             'content-type': 'application/json',
         },
-        body: JSON.stringify({ ...message, content: 'different' }),
+        body: JSON.stringify({
+            ...message,
+            payload: { ...message.payload, content: 'different' },
+        }),
     });
     assert.equal(messageConflict.status, 409);
+});
+
+test('managed commands require the envelope and expose command-status', async (t) => {
+    const { relay, cwd, sessionId, clientToken, hookToken } = await setup(t);
+    const created = await json(`${relay.url}/v1/hooks/requests`, {
+        method: 'POST',
+        headers: {
+            authorization: `Bearer ${hookToken}`,
+            'content-type': 'application/json',
+        },
+        body: JSON.stringify(hookBody(sessionId, {
+            action: { file_path: path.join(cwd, 'a.txt') },
+            nonce: 'e'.repeat(16),
+        })),
+    });
+    assert.equal(created.status, 201);
+    const flat = await json(`${relay.url}/v1/sessions/${sessionId}/commands`, {
+        method: 'POST',
+        headers: {
+            authorization: `Bearer ${clientToken}`,
+            'content-type': 'application/json',
+        },
+        body: JSON.stringify({
+            type: 'permission-decision',
+            requestId: created.body.requestId,
+            nonce: 'e'.repeat(16),
+            actionFingerprint: created.body.actionFingerprint,
+            decision: 'allow',
+        }),
+    });
+    assert.equal(flat.status, 400);
+    assert.match(flat.body.error, /invalid_command_(id|envelope)/);
+
+    const decision = envelope(sessionId, 'permission-decision', {
+        requestId: created.body.requestId,
+        nonce: 'e'.repeat(16),
+        actionFingerprint: created.body.actionFingerprint,
+        decision: 'allow',
+    });
+    const decided = await json(`${relay.url}/v1/sessions/${sessionId}/commands`, {
+        method: 'POST',
+        headers: {
+            authorization: `Bearer ${clientToken}`,
+            'content-type': 'application/json',
+        },
+        body: JSON.stringify(decision),
+    });
+    assert.equal(decided.status, 202);
+    assert.ok(Number.isSafeInteger(decided.body.commandSeq));
+    const firstEvents = await json(`${relay.url}/v1/sessions/${sessionId}/events?after=0`, {
+        headers: { authorization: `Bearer ${clientToken}` },
+    });
+    const accepted = firstEvents.body.events.find(
+        (event) => event.type === 'command-status'
+            && event.commandId === decision.commandId && event.status === 'accepted',
+    );
+    assert.ok(accepted);
+
+    const poll = await json(
+        `${relay.url}/v1/hooks/requests/${created.body.requestId}?nonce=${'e'.repeat(16)}`,
+        { headers: { authorization: `Bearer ${hookToken}` } },
+    );
+    assert.equal(poll.status, 200);
+    const secondEvents = await json(`${relay.url}/v1/sessions/${sessionId}/events?after=0`, {
+        headers: { authorization: `Bearer ${clientToken}` },
+    });
+    const consumed = secondEvents.body.events.find(
+        (event) => event.type === 'command-status'
+            && event.commandId === decision.commandId && event.status === 'consumed',
+    );
+    assert.ok(consumed);
+
+    const detail = await json(`${relay.url}/v1/sessions/${sessionId}`, {
+        headers: { authorization: `Bearer ${clientToken}` },
+    });
+    assert.equal(detail.body.relaySessionId, sessionId);
+    assert.equal(detail.body.project.cwd, cwd);
+    assert.equal(detail.body.profile.id, 'native-test');
+    assert.equal(detail.body.lastTurn, null);
+    assert.equal(detail.body.lastOutput, '');
+    assert.deepEqual(detail.body.pending, { approval: false, question: false });
+    assert.equal(detail.body.control.canSend, true);
+    assert.equal(typeof detail.body.freshness.lastActivityAt, 'string');
+    assert.equal(detail.body.guard.approvalBurstFrozen, false);
+
+    const inbox = await json(`${relay.url}/v1/inbox`, {
+        headers: { authorization: `Bearer ${relay.pairToken}` },
+    });
+    const item = inbox.body.items.find((entry) => entry.requestId === created.body.requestId);
+    assert.equal(item.status, 'consumed');
+    assert.equal(item.eventId.startsWith('evt-'), true);
+    assert.deepEqual(item.allowedActions, []);
+});
+
+test('hook inbox lists pending requests for the local CLI', async (t) => {
+    const { relay, cwd, sessionId, hookToken } = await setup(t);
+    const created = await json(`${relay.url}/v1/hooks/requests`, {
+        method: 'POST',
+        headers: {
+            authorization: `Bearer ${hookToken}`,
+            'content-type': 'application/json',
+        },
+        body: JSON.stringify(hookBody(sessionId, {
+            action: { file_path: path.join(cwd, 'a.txt') },
+            nonce: 'i'.repeat(16),
+        })),
+    });
+    assert.equal(created.status, 201);
+    const inbox = await json(`${relay.url}/v1/hooks/inbox`, {
+        headers: { authorization: `Bearer ${hookToken}` },
+    });
+    assert.equal(inbox.status, 200);
+    const request = inbox.body.requests.find(
+        (entry) => entry.requestId === created.body.requestId,
+    );
+    assert.ok(request);
+    assert.equal(request.risk, 'medium');
+    assert.equal(request.nonce, 'i'.repeat(16));
+    const bad = await json(`${relay.url}/v1/hooks/inbox`, {
+        headers: { authorization: `Bearer ${'0'.repeat(64)}` },
+    });
+    assert.equal(bad.status, 401);
+});
+
+test('message command status moves from accepted to consumed', async (t) => {
+    const { relay, sessionId, clientToken } = await setup(t);
+    const message = envelope(sessionId, 'message', { content: 'hello' }, {
+        expectedRevision: relay.sessions.get(sessionId).controlRevision,
+    });
+    const sent = await json(`${relay.url}/v1/sessions/${sessionId}/messages`, {
+        method: 'POST',
+        headers: {
+            authorization: `Bearer ${clientToken}`,
+            'content-type': 'application/json',
+        },
+        body: JSON.stringify(message),
+    });
+    assert.equal(sent.status, 202);
+    relay.ackManagedInput(sessionId, {
+        messageSeq: relay.sessions.get(sessionId).nextMessageSeq - 1,
+        commandSeq: relay.sessions.get(sessionId).nextCommandSeq - 1,
+    });
+    const events = await json(`${relay.url}/v1/sessions/${sessionId}/events?after=0`, {
+        headers: { authorization: `Bearer ${clientToken}` },
+    });
+    const statuses = events.body.events
+        .filter((event) => event.type === 'command-status'
+            && event.commandId === message.commandId)
+        .map((event) => event.status);
+    assert.deepEqual(statuses, ['accepted', 'consumed']);
+});
+
+test('a failed Stop reports command-status failed', async (t) => {
+    const { relay, sessionId, clientToken } = await setup(t);
+    const command = envelope(sessionId, 'stop');
+    const sent = await json(`${relay.url}/v1/sessions/${sessionId}/commands`, {
+        method: 'POST',
+        headers: {
+            authorization: `Bearer ${clientToken}`,
+            'content-type': 'application/json',
+        },
+        body: JSON.stringify(command),
+    });
+    assert.equal(sent.status, 202);
+    assert.equal(relay.failManagedCommand(sessionId, sent.body.commandSeq, 'STOP_FAILED'), true);
+    const events = await json(`${relay.url}/v1/sessions/${sessionId}/events?after=0`, {
+        headers: { authorization: `Bearer ${clientToken}` },
+    });
+    const failed = events.body.events.find((event) => event.type === 'command-status'
+        && event.commandId === command.commandId && event.status === 'failed');
+    assert.ok(failed);
+    assert.equal(failed.reason, 'STOP_FAILED');
+});
+
+test('a phone-pinned request survives a local presence flip', async (t) => {
+    const { relay, cwd, sessionId, clientToken, hookToken } = await setup(t);
+    const created = await json(`${relay.url}/v1/hooks/requests`, {
+        method: 'POST',
+        headers: {
+            authorization: `Bearer ${hookToken}`,
+            'content-type': 'application/json',
+        },
+        body: JSON.stringify(hookBody(sessionId, {
+            action: { file_path: path.join(cwd, 'a.txt') },
+            nonce: 'p'.repeat(16),
+        })),
+    });
+    assert.equal(created.status, 201);
+    assert.equal(created.body.pinnedOwner, 'phone');
+    relay.setLocalPresence(sessionId, true);
+    const session = relay.sessions.get(sessionId);
+    assert.equal(session.controlOwner, 'computer');
+    assert.equal(session.controlRevision, 2);
+    const decided = await json(`${relay.url}/v1/sessions/${sessionId}/commands`, {
+        method: 'POST',
+        headers: {
+            authorization: `Bearer ${clientToken}`,
+            'content-type': 'application/json',
+        },
+        body: JSON.stringify(envelope(sessionId, 'permission-decision', {
+            requestId: created.body.requestId,
+            nonce: 'p'.repeat(16),
+            actionFingerprint: created.body.actionFingerprint,
+            decision: 'allow',
+        })),
+    });
+    assert.equal(decided.status, 202);
+    const consumed = await json(
+        `${relay.url}/v1/hooks/requests/${created.body.requestId}?nonce=${'p'.repeat(16)}`,
+        { headers: { authorization: `Bearer ${hookToken}` } },
+    );
+    assert.equal(consumed.status, 200);
+    assert.equal(consumed.body.decision, 'allow_once');
+    relay.setLocalPresence(sessionId, false);
+    assert.equal(relay.sessions.get(sessionId).controlOwner, 'phone');
+    assert.equal(relay.sessions.get(sessionId).controlRevision, 3);
 });
 
 test('managed high-risk Bash rejects phone allow but accepts a local decision', async (t) => {
@@ -379,13 +677,12 @@ test('managed high-risk Bash rejects phone allow but accepts a local decision', 
             authorization: `Bearer ${clientToken}`,
             'content-type': 'application/json',
         },
-        body: JSON.stringify({
-            type: 'permission-decision',
+        body: JSON.stringify(envelope(sessionId, 'permission-decision', {
             requestId: created.body.requestId,
             nonce: 'm'.repeat(16),
             actionFingerprint: created.body.actionFingerprint,
             decision: 'allow',
-        }),
+        })),
     });
     assert.equal(denied.status, 403);
     assert.equal(denied.body.error, 'decision_forbidden');
@@ -467,15 +764,14 @@ test('pending hook state survives a relay restart', async (t) => {
             authorization: `Bearer ${clientToken}`,
             'content-type': 'application/json',
         },
-        body: JSON.stringify({
-            type: 'permission-decision',
+        body: JSON.stringify(envelope(sessionId, 'permission-decision', {
             requestId: request.body.requestId,
             nonce: 'r'.repeat(16),
             actionFingerprint: request.body.actionFingerprint,
             decision: 'allow',
-        }),
+        })),
     });
-    assert.equal(decided.status, 201);
+    assert.equal(decided.status, 202);
     const consumed = await json(
         `${relay.url}/v1/hooks/requests/${request.body.requestId}?nonce=${'r'.repeat(16)}`,
         { headers: { authorization: `Bearer ${hookToken}` } },
@@ -539,17 +835,25 @@ test('managed API: client token, inbox and control', async (t) => {
     assert.equal(detail.body.kind, 'managed');
     assert.equal(detail.body.state, 'waiting_approval');
 
+    const controlCommand = envelope(
+        sessionId, 'control', { owner: 'computer' }, { expectedRevision: 1 },
+    );
     const control = await json(`${relay.url}/v1/sessions/${sessionId}/control`, {
         method: 'POST',
         headers: {
             authorization: `Bearer ${minted.body.clientToken}`,
             'content-type': 'application/json',
         },
-        body: JSON.stringify({ owner: 'computer', expectedRevision: 1 }),
+        body: JSON.stringify(controlCommand),
     });
-    assert.equal(control.status, 200);
+    assert.equal(control.status, 202);
     assert.equal(control.body.owner, 'computer');
     assert.equal(control.body.revision, 2);
+    const controlEvents = await json(`${relay.url}/v1/sessions/${sessionId}/events?after=0`, {
+        headers: { authorization: `Bearer ${minted.body.clientToken}` },
+    });
+    assert.ok(controlEvents.body.events.some((event) => event.type === 'command-status'
+        && event.commandId === controlCommand.commandId && event.status === 'executed'));
 
     const second = await json(`${relay.url}/v1/hooks/requests`, {
         method: 'POST',
@@ -587,22 +891,24 @@ test('handoff moves a pending request to the computer', async (t) => {
             authorization: `Bearer ${clientToken}`,
             'content-type': 'application/json',
         },
-        body: JSON.stringify({ type: 'handoff', requestId: created.body.requestId }),
+        body: JSON.stringify(envelope(
+            sessionId, 'handoff', { requestId: created.body.requestId },
+            { expectedRevision: 1 },
+        )),
     });
-    assert.equal(handoff.status, 201);
+    assert.equal(handoff.status, 202);
     const phone = await json(`${relay.url}/v1/sessions/${sessionId}/commands`, {
         method: 'POST',
         headers: {
             authorization: `Bearer ${clientToken}`,
             'content-type': 'application/json',
         },
-        body: JSON.stringify({
-            type: 'permission-decision',
+        body: JSON.stringify(envelope(sessionId, 'permission-decision', {
             requestId: created.body.requestId,
             nonce: 'h'.repeat(16),
             actionFingerprint: created.body.actionFingerprint,
             decision: 'allow',
-        }),
+        })),
     });
     assert.equal(phone.status, 403);
     assert.equal(phone.body.error, 'decision_owner_mismatch');
@@ -631,7 +937,9 @@ test('a stale message revision is rejected after a control change', async (t) =>
             authorization: `Bearer ${clientToken}`,
             'content-type': 'application/json',
         },
-        body: JSON.stringify({ content: 'stale', expectedRevision: 1 }),
+        body: JSON.stringify(envelope(
+            sessionId, 'message', { content: 'stale' }, { expectedRevision: 1 },
+        )),
     });
     assert.equal(stale.status, 409);
     assert.equal(stale.body.error, 'control_revision_stale');
@@ -641,12 +949,12 @@ test('a stale message revision is rejected after a control change', async (t) =>
             authorization: `Bearer ${clientToken}`,
             'content-type': 'application/json',
         },
-        body: JSON.stringify({
-            content: 'current',
-            expectedRevision: relay.sessions.get(sessionId).controlRevision,
-        }),
+        body: JSON.stringify(envelope(
+            sessionId, 'message', { content: 'current' },
+            { expectedRevision: relay.sessions.get(sessionId).controlRevision },
+        )),
     });
-    assert.equal(current.status, 201);
+    assert.equal(current.status, 202);
 });
 
 test('device revocation keeps the managed task and its hook alive', async (t) => {
@@ -706,7 +1014,9 @@ test('local presence blocks phone input but keeps Stop available', async (t) => 
             authorization: `Bearer ${clientToken}`,
             'content-type': 'application/json',
         },
-        body: JSON.stringify({ content: 'should not send' }),
+        body: JSON.stringify(envelope(sessionId, 'message', { content: 'should not send' }, {
+            expectedRevision: relay.sessions.get(sessionId).controlRevision,
+        })),
     });
     assert.equal(blocked.status, 403);
     assert.equal(blocked.body.error, 'control_denied');
@@ -724,9 +1034,9 @@ test('local presence blocks phone input but keeps Stop available', async (t) => 
             authorization: `Bearer ${clientToken}`,
             'content-type': 'application/json',
         },
-        body: JSON.stringify({ type: 'stop' }),
+        body: JSON.stringify(envelope(sessionId, 'stop')),
     });
-    assert.equal(stop.status, 201);
+    assert.equal(stop.status, 202);
 
     relay.setLocalPresence(sessionId, false);
     const sent = await json(`${relay.url}/v1/sessions/${sessionId}/messages`, {
@@ -735,12 +1045,12 @@ test('local presence blocks phone input but keeps Stop available', async (t) => 
             authorization: `Bearer ${clientToken}`,
             'content-type': 'application/json',
         },
-        body: JSON.stringify({
-            content: 'after local exit',
-            expectedRevision: relay.sessions.get(sessionId).controlRevision,
-        }),
+        body: JSON.stringify(envelope(
+            sessionId, 'message', { content: 'after local exit' },
+            { expectedRevision: relay.sessions.get(sessionId).controlRevision },
+        )),
     });
-    assert.equal(sent.status, 201);
+    assert.equal(sent.status, 202);
 });
 
 test('an expired decision is visible in the inbox', async (t) => {

@@ -84,7 +84,13 @@ export class ManagedInputBridge {
                     shortId: task.native?.shortId,
                 });
             } catch (error) {
+                // Do not acknowledge a Stop that did not happen; the command
+                // stays pending and is retried on the next scan.
                 this.onLog(`managed input stop failed: ${error.code || error.message}`);
+                this.relay.failManagedCommand?.(
+                    sessionId, stop.seq, error.code || 'STOP_FAILED',
+                );
+                return;
             }
             this.relay.ackManagedInput(sessionId, {
                 messageSeq: input.messageSeq,

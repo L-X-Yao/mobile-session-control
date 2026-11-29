@@ -4,7 +4,11 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { createTaskRoot, setRelayBinding } from '../src/managed/task-root.mjs';
-import { runHook, runHookMain } from '../src/managed/hook-client.mjs';
+import {
+    hookActionFingerprint,
+    runHook,
+    runHookMain,
+} from '../src/managed/hook-client.mjs';
 
 const INPUT = JSON.stringify({
     session_id: 'native-uuid',
@@ -47,19 +51,28 @@ function response(status, body) {
     };
 }
 
+function fingerprintFrom(options) {
+    return hookActionFingerprint(JSON.parse(options.body));
+}
+
 test('hook allow posts once and returns the Claude hook JSON', async (t) => {
     const { root, token } = makeRoot(t);
     const calls = [];
+    let fingerprint = null;
     const fetchImpl = async (url, options) => {
         calls.push({ url, options });
         if (options.method === 'POST') {
+            fingerprint = fingerprintFrom(options);
             return response(201, {
                 requestId: 'dec_abcdef0123456789',
-                actionFingerprint: 'sha256:abc',
+                actionFingerprint: fingerprint,
                 expiresAt: '2026-11-29T00:00:00.000Z',
             });
         }
-        return response(200, { status: 'consumed', decision: 'allow_once', reason: 'ok' });
+        return response(200, {
+            status: 'consumed', decision: 'allow_once', reason: 'ok',
+            actionFingerprint: fingerprint,
+        });
     };
     const result = await runHook({
         taskRoot: root,
@@ -91,12 +104,22 @@ test('hook allow posts once and returns the Claude hook JSON', async (t) => {
 
 test('hook deny and expiry produce deny', async (t) => {
     const { root } = makeRoot(t);
+    let denyFingerprint = null;
     const deny = await runHook({
         taskRoot: root,
         stdinText: INPUT,
-        fetchImpl: async (url, options) => (options.method === 'POST'
-            ? response(201, { requestId: 'dec_abcdef0123456789', actionFingerprint: 'sha256:abc' })
-            : response(200, { status: 'consumed', decision: 'deny', reason: 'no' })),
+        fetchImpl: async (url, options) => {
+            if (options.method === 'POST') {
+                denyFingerprint = fingerprintFrom(options);
+                return response(201, {
+                    requestId: 'dec_abcdef0123456789', actionFingerprint: denyFingerprint,
+                });
+            }
+            return response(200, {
+                status: 'consumed', decision: 'deny', reason: 'no',
+                actionFingerprint: denyFingerprint,
+            });
+        },
         randomBytes: () => Buffer.from('c'.repeat(16)),
         now: () => 0,
         timeoutMs: 1000,
@@ -105,12 +128,22 @@ test('hook deny and expiry produce deny', async (t) => {
     assert.equal(deny.hookSpecificOutput.permissionDecision, 'deny');
     assert.equal(deny.hookSpecificOutput.permissionDecisionReason, 'no');
 
+    let expiredFingerprint = null;
     const expired = await runHook({
         taskRoot: root,
         stdinText: INPUT,
-        fetchImpl: async (url, options) => (options.method === 'POST'
-            ? response(201, { requestId: 'dec_abcdef0123456789', actionFingerprint: 'sha256:abc' })
-            : response(200, { status: 'expired', decision: 'deny', reason: 'expired' })),
+        fetchImpl: async (url, options) => {
+            if (options.method === 'POST') {
+                expiredFingerprint = fingerprintFrom(options);
+                return response(201, {
+                    requestId: 'dec_abcdef0123456789', actionFingerprint: expiredFingerprint,
+                });
+            }
+            return response(200, {
+                status: 'expired', decision: 'deny', reason: 'expired',
+                actionFingerprint: expiredFingerprint,
+            });
+        },
         randomBytes: () => Buffer.from('d'.repeat(16)),
         now: () => 0,
         timeoutMs: 1000,
@@ -164,16 +197,24 @@ test('question answers return updatedInput for AskUserQuestion', async (t) => {
             }],
         },
     });
+    let fingerprint = null;
     const result = await runHook({
         taskRoot: root,
         stdinText: questionInput,
-        fetchImpl: async (url, options) => (options.method === 'POST'
-            ? response(201, { requestId: 'dec_abcdef0123456789', actionFingerprint: 'sha256:abc' })
-            : response(200, {
+        fetchImpl: async (url, options) => {
+            if (options.method === 'POST') {
+                fingerprint = fingerprintFrom(options);
+                return response(201, {
+                    requestId: 'dec_abcdef0123456789', actionFingerprint: fingerprint,
+                });
+            }
+            return response(200, {
                 status: 'consumed',
                 decision: 'answer',
                 answers: { 'Pick one': 'A' },
-            })),
+                actionFingerprint: fingerprint,
+            });
+        },
         randomBytes: () => Buffer.from('f'.repeat(16)),
         now: () => 0,
         timeoutMs: 1000,
@@ -193,7 +234,10 @@ test('a network drop during polling fails closed', async (t) => {
         fetchImpl: async (url, options) => {
             calls += 1;
             if (options.method === 'POST') {
-                return response(201, { requestId: 'dec_abcdef0123456789', actionFingerprint: 'sha256:abc' });
+                return response(201, {
+                    requestId: 'dec_abcdef0123456789',
+                    actionFingerprint: fingerprintFrom(options),
+                });
             }
             throw new Error('network down');
         },
@@ -203,6 +247,45 @@ test('a network drop during polling fails closed', async (t) => {
         pollMs: 0,
     }), /MSC_HOOK_RELAY_UNAVAILABLE/);
     assert.equal(calls, 2);
+});
+
+test('hook rejects a mismatched action fingerprint before execution', async (t) => {
+    const { root } = makeRoot(t);
+    await assert.rejects(() => runHook({
+        taskRoot: root,
+        stdinText: INPUT,
+        fetchImpl: async (url, options) => (options.method === 'POST'
+            ? response(201, {
+                requestId: 'dec_abcdef0123456789',
+                actionFingerprint: 'sha256:wrong-created',
+            })
+            : response(200, { status: 'consumed', decision: 'allow_once' })),
+        randomBytes: () => Buffer.from('1'.repeat(16)),
+        now: () => 0,
+        timeoutMs: 1000,
+        pollMs: 0,
+    }), /MSC_HOOK_FINGERPRINT_MISMATCH/);
+
+    await assert.rejects(() => runHook({
+        taskRoot: root,
+        stdinText: INPUT,
+        fetchImpl: async (url, options) => {
+            if (options.method === 'POST') {
+                return response(201, {
+                    requestId: 'dec_abcdef0123456789',
+                    actionFingerprint: fingerprintFrom(options),
+                });
+            }
+            return response(200, {
+                status: 'consumed', decision: 'allow_once',
+                actionFingerprint: 'sha256:wrong-polled',
+            });
+        },
+        randomBytes: () => Buffer.from('2'.repeat(16)),
+        now: () => 0,
+        timeoutMs: 1000,
+        pollMs: 0,
+    }), /MSC_HOOK_FINGERPRINT_MISMATCH/);
 });
 
 test('hook poll timeout exits non-zero and never allows', async (t) => {
@@ -216,7 +299,7 @@ test('hook poll timeout exits non-zero and never allows', async (t) => {
             if (options.method === 'POST') {
                 return response(201, {
                     requestId: 'dec_abcdef0123456789',
-                    actionFingerprint: 'sha256:abc',
+                    actionFingerprint: fingerprintFrom(options),
                 });
             }
             clock += 100;
@@ -237,12 +320,21 @@ test('runHookMain writes one hook JSON object and returns zero', async (t) => {
     const { root } = makeRoot(t);
     let out = '';
     let err = '';
+    let fingerprint = null;
     const code = await runHookMain({
         taskRoot: root,
         stdin: INPUT,
-        fetchImpl: async (url, options) => (options.method === 'POST'
-            ? response(201, { requestId: 'dec_abcdef0123456789', actionFingerprint: 'sha256:abc' })
-            : response(200, { status: 'decided', decision: 'allow_once' })),
+        fetchImpl: async (url, options) => {
+            if (options.method === 'POST') {
+                fingerprint = fingerprintFrom(options);
+                return response(201, {
+                    requestId: 'dec_abcdef0123456789', actionFingerprint: fingerprint,
+                });
+            }
+            return response(200, {
+                status: 'decided', decision: 'allow_once', actionFingerprint: fingerprint,
+            });
+        },
         randomBytes: () => Buffer.from('e'.repeat(16)),
         now: () => 0,
         timeoutMs: 1000,

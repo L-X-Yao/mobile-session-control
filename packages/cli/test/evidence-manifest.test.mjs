@@ -37,9 +37,13 @@ function writePack(dir, { manifest, body = 'evidence\n' } = {}) {
 
 test('private evidence packs validate when present', {
     skip: !fs.existsSync(LOCAL) ? 'no .local on this checkout' : false,
-}, () => {
+}, (t) => {
     const result = run([]);
     assert.equal(result.status, 0, result.stderr || result.stdout);
+    if (result.stdout.startsWith('SKIP evidence')) {
+        t.skip('.local exists but has no evidence pack');
+        return;
+    }
     assert.match(result.stdout, /^OK evidence /);
 });
 

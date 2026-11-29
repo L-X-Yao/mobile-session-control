@@ -74,6 +74,24 @@ async function requestJson(fetchImpl, url, options) {
     return { response, body };
 }
 
+function canonical(value) {
+    if (Array.isArray(value)) return `[${value.map(canonical).join(',')}]`;
+    if (value && typeof value === 'object') {
+        const keys = Object.keys(value).sort();
+        return `{${keys.map((key) => `${JSON.stringify(key)}:${canonical(value[key])}`).join(',')}}`;
+    }
+    return JSON.stringify(value);
+}
+
+function expectedFingerprint({ sessionId, toolUseId, tool, action, nonce }) {
+    const material = canonical({ sessionId, toolUseId, tool, action, nonce });
+    return `sha256:${crypto.createHash('sha256').update(material, 'utf8').digest('hex')}`;
+}
+
+export function hookActionFingerprint(fields) {
+    return expectedFingerprint(fields);
+}
+
 function decisionOutput(decision, reason, input, answers = null) {
     const allow = decision === 'allow_once' || decision === 'answer';
     const output = {
@@ -108,6 +126,13 @@ export async function runHook({
     const { task, hookToken } = readTask(taskRoot);
     const input = parseInput(stdinText);
     const nonce = randomBytes(16).toString('hex');
+    const fingerprint = expectedFingerprint({
+        sessionId: task.relay.sessionId,
+        toolUseId: input.tool_use_id,
+        tool: input.tool_name,
+        action: input.tool_input,
+        nonce,
+    });
     const body = {
         sessionId: task.relay.sessionId,
         nativeSessionId: input.session_id,
@@ -128,6 +153,9 @@ export async function runHook({
         || typeof created.body.actionFingerprint !== 'string') {
         fail(`MSC_HOOK_CREATE_FAILED_${created.response.status}`);
     }
+    if (created.body.actionFingerprint !== fingerprint) {
+        fail('MSC_HOOK_FINGERPRINT_MISMATCH');
+    }
     const requestId = created.body.requestId;
     const deadline = now() + timeoutMs;
     while (now() < deadline) {
@@ -146,6 +174,9 @@ export async function runHook({
         if (polled.response.status === 200 && polled.body
             && typeof polled.body.status === 'string') {
             if (polled.body.status === 'consumed' || polled.body.status === 'decided') {
+                if (polled.body.actionFingerprint !== fingerprint) {
+                    fail('MSC_HOOK_FINGERPRINT_MISMATCH');
+                }
                 return decisionOutput(
                     polled.body.decision,
                     polled.body.reason,
@@ -154,6 +185,9 @@ export async function runHook({
                 );
             }
             if (polled.body.status === 'expired' || polled.body.status === 'revoked') {
+                if (polled.body.actionFingerprint !== fingerprint) {
+                    fail('MSC_HOOK_FINGERPRINT_MISMATCH');
+                }
                 return decisionOutput('deny', polled.body.status);
             }
             await sleep(pollMs);

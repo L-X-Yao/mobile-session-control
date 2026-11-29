@@ -501,8 +501,9 @@ private fun ApprovalCard(event: MscEvent, state: UiState, model: MscViewModel) {
     val decided = event.requestId?.let { it in state.decidedRequests } == true
     val hasActions = event.allowedActions.isNotEmpty()
     val local = state.active?.localPresent == true
-    val canAllow = !decided && !local && (!hasActions || "allow_once" in event.allowedActions)
-    val canDeny = !decided && !local && (!hasActions || "deny" in event.allowedActions)
+    val phonePinned = event.pinnedOwner == "phone"
+    val canAllow = !decided && (!hasActions || "allow_once" in event.allowedActions)
+    val canDeny = !decided && (!hasActions || "deny" in event.allowedActions)
     Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
         Column(modifier = Modifier.padding(14.dp)) {
             Text("需要审批：${event.tool ?: "unknown"}", fontWeight = FontWeight.SemiBold)
@@ -513,8 +514,10 @@ private fun ApprovalCard(event: MscEvent, state: UiState, model: MscViewModel) {
             event.pinnedOwner?.let {
                 Text("决策方：$it", style = MaterialTheme.typography.bodySmall)
             }
-            if (local) {
+            if (local && !phonePinned) {
                 Text("电脑接管中，手机只读", style = MaterialTheme.typography.bodySmall)
+            } else if (local && phonePinned) {
+                Text("此卡在电脑接管前已发给手机，仍可处理", style = MaterialTheme.typography.bodySmall)
             }
             event.detail?.let {
                 Spacer(Modifier.height(8.dp))

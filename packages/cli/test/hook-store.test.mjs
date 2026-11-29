@@ -248,6 +248,11 @@ test('Bash medium is deny-by-default and task-scoped', () => {
         'git diff --output=/tmp/x',
         'git diff --ext-diff',
         'npm test -- --watch',
+        'rg --pre=/bin/echo a.txt a.txt',
+        'grep --file=/tmp/outside-pattern file',
+        'wc --files0-from=/tmp/outside-list',
+        'ls --color=auto',
+        'head -n 10 file',
     ];
     for (const command of high) {
         assert.equal(classifyRisk({ tool: 'Bash', action: { command }, cwd }), 'high', command);
@@ -264,6 +269,7 @@ test('Bash medium is deny-by-default and task-scoped', () => {
         'git status',
         'git diff --stat',
         'git log --oneline -5',
+        'git log --format=%H',
         'git show HEAD',
         'npm test',
         'npm run lint',
@@ -273,6 +279,30 @@ test('Bash medium is deny-by-default and task-scoped', () => {
     for (const command of medium) {
         assert.equal(classifyRisk({ tool: 'Bash', action: { command }, cwd }), 'medium', command);
     }
+});
+
+test('a symlink inside the task path cannot escape the path check', (t) => {
+    const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'msc-hook-cwd-'));
+    const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'msc-hook-outside-'));
+    t.after(() => {
+        fs.rmSync(cwd, { recursive: true, force: true });
+        fs.rmSync(outside, { recursive: true, force: true });
+    });
+    const secret = path.join(outside, 'secret');
+    fs.writeFileSync(secret, 'secret\n');
+    fs.symlinkSync(outside, path.join(cwd, 'link'));
+    assert.equal(classifyRisk({
+        tool: 'Read', action: { file_path: path.join(cwd, 'link', 'secret') }, cwd,
+    }), 'high');
+    assert.equal(classifyRisk({
+        tool: 'Write', action: { file_path: path.join(cwd, 'link', 'new') }, cwd,
+    }), 'high');
+    assert.equal(classifyRisk({
+        tool: 'Bash', action: { command: `cat ${path.join(cwd, 'link', 'secret')}` }, cwd,
+    }), 'high');
+    assert.equal(classifyRisk({
+        tool: 'Read', action: { file_path: path.join(cwd, 'inside') }, cwd,
+    }), 'auto');
 });
 
 test('computer-pinned requests reject phone decisions and accept local decisions', (t) => {
@@ -325,6 +355,8 @@ test('a burst freezes later requests to computer-only', (t) => {
     assert.equal(third.frozen, true);
     assert.equal(third.pinnedOwner, 'computer');
     assert.deepEqual(third.allowedActions, ['stop', 'handoff']);
+    assert.equal(store.burstState(SESSION).approvalBurstFrozen, true);
+    assert.ok(store.burstState(SESSION).until);
     assert.throws(() => store.decidePhone({
         requestId: third.requestId,
         nonce: third.nonce,

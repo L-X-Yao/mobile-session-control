@@ -258,6 +258,39 @@ function bodyHash(body) {
     return crypto.createHash('sha256').update(stableString(copy), 'utf8').digest('hex');
 }
 
+const MANAGED_ENVELOPE_TYPES = new Set([
+    'message', 'permission-decision', 'question-answer', 'stop', 'control', 'handoff',
+]);
+
+function parseManagedEnvelope(body, allowedTypes) {
+    if (!body || typeof body !== 'object' || Array.isArray(body)) {
+        return { error: 'invalid_command_envelope' };
+    }
+    if (!isText(body.commandId, 128)) return { error: 'invalid_command_id' };
+    if (!isText(body.relaySessionId, 128)) return { error: 'invalid_relay_session_id' };
+    if (!MANAGED_ENVELOPE_TYPES.has(body.type) || !allowedTypes.includes(body.type)) {
+        return { error: 'invalid_command_type' };
+    }
+    if (!body.payload || typeof body.payload !== 'object' || Array.isArray(body.payload)) {
+        return { error: 'invalid_command_payload' };
+    }
+    if (body.expectedRevision !== undefined && !Number.isSafeInteger(body.expectedRevision)) {
+        return { error: 'invalid_control_revision' };
+    }
+    if (body.clientSentAt !== undefined && !isText(body.clientSentAt, 64)) {
+        return { error: 'invalid_client_sent_at' };
+    }
+    return {
+        envelope: body,
+        flat: {
+            ...body.payload,
+            type: body.type,
+            commandId: body.commandId,
+            expectedRevision: body.expectedRevision,
+        },
+    };
+}
+
 function routeParts(pathname) {
     return pathname.split('/').filter(Boolean);
 }
@@ -712,9 +745,10 @@ export async function createRelay({
             } else {
                 for (const session of sessions.values()) {
                     if (session.closedAt) {
-                        // Closed-session history must not keep a device token
-                        // that hydration would restore after a restart.
+                        // Closed-session history must not keep a device or
+                        // worker token that hydration would restore.
                         session.clientToken = '';
+                        session.workerToken = '';
                         session.mintedClientTokens = [];
                         continue;
                     }
@@ -722,8 +756,9 @@ export async function createRelay({
                     session.pendingPermission = null;
                     session.pendingKind = null;
                     session.localPresent = false;
+                    const binding = hookStore.setOwner(session.id, 'none');
                     session.controlOwner = 'none';
-                    session.controlRevision += 1;
+                    session.controlRevision = binding.revision;
                     session.clientToken = '';
                     session.mintedClientTokens = [];
                 }
@@ -817,6 +852,19 @@ export async function createRelay({
             return;
         }
 
+        if (parts.length === 3 && parts[0] === 'v1' && parts[1] === 'hooks'
+            && parts[2] === 'inbox' && req.method === 'GET') {
+            try {
+                const task = hookStore.authenticate(bearerToken(req));
+                const requests = hookStore.listForSession(task.sessionId)
+                    .filter((request) => request.status === 'pending');
+                sendJson(res, 200, { requests });
+            } catch (error) {
+                sendHookFailure(res, error);
+            }
+            return;
+        }
+
         if (parts[0] === 'v1' && parts[1] === 'hooks' && parts[2] === 'requests') {
             const hookToken = bearerToken(req);
             if (parts.length === 3 && req.method === 'POST') {
@@ -859,6 +907,20 @@ export async function createRelay({
                         request.actor || 'system',
                         result.decision || null,
                     );
+                    const session = sessions.get(request.sessionId);
+                    if (session?.kind === 'managed') {
+                        const command = session.commands.find(
+                            (item) => item.requestId === request.requestId && item.commandId,
+                        );
+                        if (command) {
+                            appendCommandStatus(
+                                session,
+                                command.commandId,
+                                result.status === 'consumed' ? 'consumed' : result.status,
+                                request.decision || null,
+                            );
+                        }
+                    }
                     clearManagedApproval(request.requestId);
                     sendJson(res, 200, result);
                 } catch (error) {
@@ -907,21 +969,16 @@ export async function createRelay({
                     kind: session.kind,
                     taskId: session.taskId,
                     name: session.managedName,
-                    profile: session.managedProfileId,
+                    profileId: session.managedProfileId,
                     model: session.managedModel,
                     state: session.managedState,
                     reasonCode: session.managedReasonCode,
                     reasonMessage: session.managedReasonMessage,
-                    control: {
-                        owner: session.controlOwner,
-                        revision: session.controlRevision,
-                        localPresent: session.localPresent,
-                    },
-                    updatedAt: session.managedUpdatedAt,
                     messageCount: session.messages.length,
                     eventCount: session.events.length,
                     lastMessageSeq: session.messages.at(-1)?.seq ?? 0,
                     lastEventSeq: session.events.at(-1)?.seq ?? 0,
+                    ...taskSummary(session),
                 };
                 if (isManager) {
                     body.workerToken = session.workerToken;
@@ -1040,6 +1097,7 @@ export async function createRelay({
             sendJson(res, 200, {
                 relaySessionId: session.id,
                 clientToken: token,
+                tokenTtlMs,
                 expiresAt: tokenTtlMs > 0
                     ? new Date(issuedAt + tokenTtlMs).toISOString() : null,
             });
@@ -1071,32 +1129,71 @@ export async function createRelay({
                 sendJson(res, 403, { error: 'task_not_managed' });
                 return;
             }
-            const body = await readBodyOrRespond(req, res);
+            let body = await readBodyOrRespond(req, res);
             if (!body) return;
-            const owner = body?.payload?.owner ?? body.owner;
-            const expectedRevision = body.expectedRevision ?? body.revision;
+            const parsed = parseManagedEnvelope(body, ['control']);
+            if (parsed.error) {
+                sendJson(res, 400, { error: parsed.error });
+                return;
+            }
+            if (parsed.envelope.relaySessionId !== session.id) {
+                sendJson(res, 400, { error: 'invalid_relay_session_id' });
+                return;
+            }
+            body = parsed.flat;
+            const owner = body.owner;
+            const expectedRevision = body.expectedRevision;
+            const failControl = (status, error) => {
+                appendCommandStatus(session, body.commandId, status, error);
+                persist();
+                sendJson(res, status === 'failed' && error === 'control_denied' ? 403
+                    : error === 'control_revision_stale' ? 409 : 400, { error });
+            };
             if (owner !== 'computer' && owner !== 'phone' && owner !== 'none') {
-                sendJson(res, 400, { error: 'invalid_control_owner' });
+                failControl('failed', 'invalid_control_owner');
                 return;
             }
             if (!Number.isSafeInteger(expectedRevision)) {
-                sendJson(res, 400, { error: 'invalid_control_revision' });
+                failControl('failed', 'invalid_control_revision');
+                return;
+            }
+            const commandHash = bodyHash(body);
+            const seen = session.commandIds.find((entry) => entry.id === body.commandId);
+            if (seen) {
+                if (seen.hash === commandHash) {
+                    sendJson(res, 200, { commandSeq: seen.seq, duplicate: true });
+                } else {
+                    sendJson(res, 409, { error: 'command_id_conflict' });
+                }
                 return;
             }
             if (owner === 'phone' && session.localPresent) {
-                sendJson(res, 403, { error: 'control_denied' });
+                failControl('failed', 'control_denied');
                 return;
             }
             if (expectedRevision !== session.controlRevision) {
-                sendJson(res, 409, { error: 'control_revision_stale' });
+                failControl('failed', 'control_revision_stale');
                 return;
             }
             const binding = hookStore.setOwner(session.id, owner);
             session.controlOwner = owner;
             session.controlRevision = binding.revision;
+            const seq = session.nextCommandSeq;
+            session.nextCommandSeq += 1;
+            session.commands.push({
+                seq,
+                at: new Date().toISOString(),
+                type: 'control',
+                commandId: body.commandId,
+                owner,
+            });
+            session.commandIds.push({ id: body.commandId, hash: commandHash, seq });
+            appendCommandStatus(session, body.commandId, 'accepted');
             appendControlEvent(session);
+            appendCommandStatus(session, body.commandId, 'executed');
             persist();
-            sendJson(res, 200, {
+            sendJson(res, 202, {
+                commandSeq: seq,
                 owner: session.controlOwner,
                 revision: session.controlRevision,
                 localPresent: session.localPresent,
@@ -1117,20 +1214,15 @@ export async function createRelay({
                 kind: session.kind,
                 taskId: session.taskId,
                 name: session.managedName,
-                profile: session.managedProfileId,
+                profileId: session.managedProfileId,
                 model: session.managedModel,
                 state: session.managedState,
                 reasonCode: session.managedReasonCode,
                 reasonMessage: session.managedReasonMessage,
-                control: {
-                    owner: session.controlOwner,
-                    revision: session.controlRevision,
-                    localPresent: session.localPresent,
-                },
-                updatedAt: session.managedUpdatedAt,
                 messageCount: session.messages.length,
                 eventCount: session.events.length,
                 commandCount: session.commands.length,
+                ...taskSummary(session),
             });
             return;
         }
@@ -1216,15 +1308,34 @@ export async function createRelay({
                 sendJson(res, 409, { error: 'session_closed' });
                 return;
             }
-            const body = await readBodyOrRespond(req, res);
+            let body = await readBodyOrRespond(req, res);
             if (!body) return;
             if (session.closedAt) {
                 sendJson(res, 409, { error: 'session_closed' });
                 return;
             }
-            if (session.kind === 'managed' && session.localPresent && body.type !== 'stop') {
-                sendJson(res, 403, { error: 'control_denied' });
-                return;
+            if (session.kind === 'managed') {
+                const parsed = parseManagedEnvelope(
+                    body, ['permission-decision', 'question-answer', 'stop', 'handoff'],
+                );
+                if (parsed.error) {
+                    sendJson(res, 400, { error: parsed.error });
+                    return;
+                }
+                if (parsed.envelope.relaySessionId !== session.id) {
+                    sendJson(res, 400, { error: 'invalid_relay_session_id' });
+                    return;
+                }
+                body = parsed.flat;
+                if (body.type === 'handoff' && !Number.isSafeInteger(body.expectedRevision)) {
+                    sendJson(res, 400, { error: 'invalid_control_revision' });
+                    return;
+                }
+                if (body.expectedRevision !== undefined
+                    && body.expectedRevision !== session.controlRevision) {
+                    sendJson(res, 409, { error: 'control_revision_stale' });
+                    return;
+                }
             }
             let commandHash = null;
             if (body.commandId !== undefined) {
@@ -1236,7 +1347,9 @@ export async function createRelay({
                 const seen = session.commandIds.find((entry) => entry.id === body.commandId);
                 if (seen) {
                     if (seen.hash === commandHash) {
-                        sendJson(res, 200, { seq: seen.seq, duplicate: true });
+                        sendJson(res, 200, session.kind === 'managed'
+                            ? { commandSeq: seen.seq, duplicate: true }
+                            : { seq: seen.seq, duplicate: true });
                     } else {
                         sendJson(res, 409, { error: 'command_id_conflict' });
                     }
@@ -1248,59 +1361,57 @@ export async function createRelay({
                 sendJson(res, 400, { error: invalid });
                 return;
             }
-            if (body.type === 'permission-decision' && session.kind === 'managed') {
-                if (!isText(body.nonce, 128) || !isText(body.actionFingerprint, 200)) {
-                    sendJson(res, 400, { error: 'invalid_command_decision' });
+            if (body.type === 'permission-decision') {
+                // Validate the session binding before any HookStore mutation.
+                if (session.pendingPermission !== body.requestId
+                    || session.pendingKind !== 'permission') {
+                    sendJson(res, 409, { error: 'permission_not_pending' });
                     return;
                 }
-                try {
-                    const decided = hookStore.decidePhone({
-                        requestId: body.requestId,
-                        nonce: body.nonce,
-                        actionFingerprint: body.actionFingerprint,
-                        decision: body.decision === 'allow' ? 'allow_once' : body.decision,
-                        reason: body.reason ?? null,
-                    });
-                    appendRequestStatus(decided, 'decided', 'user', decided.decision);
-                } catch (error) {
-                    sendHookFailure(res, error);
-                    return;
+                if (session.kind === 'managed') {
+                    if (!isText(body.nonce, 128) || !isText(body.actionFingerprint, 200)) {
+                        sendJson(res, 400, { error: 'invalid_command_decision' });
+                        return;
+                    }
+                    try {
+                        const decided = hookStore.decidePhone({
+                            requestId: body.requestId,
+                            nonce: body.nonce,
+                            actionFingerprint: body.actionFingerprint,
+                            decision: body.decision === 'allow' ? 'allow_once' : body.decision,
+                            reason: body.reason ?? null,
+                        });
+                        appendRequestStatus(decided, 'decided', 'user', decided.decision);
+                    } catch (error) {
+                        sendHookFailure(res, error);
+                        return;
+                    }
                 }
-            }
-            if (body.type === 'permission-decision'
-                && (session.pendingPermission !== body.requestId
-                    || session.pendingKind !== 'permission')) {
-                sendJson(res, 409, { error: 'permission_not_pending' });
-                return;
             }
             if (body.type === 'handoff') {
                 if (session.kind !== 'managed') {
                     sendJson(res, 409, { error: 'task_not_managed' });
                     return;
                 }
+                if (session.pendingPermission !== body.requestId
+                    || session.pendingKind !== 'permission') {
+                    sendJson(res, 409, { error: 'permission_not_pending' });
+                    return;
+                }
                 try {
                     hookStore.handoff({ requestId: body.requestId });
+                    const binding = hookStore.setOwner(session.id, 'computer');
                     session.controlOwner = 'computer';
-                    session.controlRevision += 1;
+                    session.controlRevision = binding.revision;
                     appendControlEvent(session);
                 } catch (error) {
                     sendHookFailure(res, error);
                     return;
                 }
             }
-            if (body.type === 'question-answer' && session.kind === 'managed') {
-                try {
-                    const answered = hookStore.answerQuestion({
-                        requestId: body.requestId,
-                        answers: body.answers,
-                    });
-                    appendRequestStatus(answered, 'decided', 'user', 'answer');
-                } catch (error) {
-                    sendHookFailure(res, error);
-                    return;
-                }
-            }
             if (body.type === 'question-answer') {
+                // Validate the session binding and the answer set before the
+                // HookStore can mark the request decided.
                 if (session.pendingPermission !== body.requestId
                     || session.pendingKind !== 'question') {
                     sendJson(res, 409, { error: 'question_not_pending' });
@@ -1313,10 +1424,27 @@ export async function createRelay({
                     sendJson(res, 400, { error: 'invalid_command_answers' });
                     return;
                 }
+                if (session.kind === 'managed') {
+                    try {
+                        const answered = hookStore.answerQuestion({
+                            requestId: body.requestId,
+                            answers: body.answers,
+                        });
+                        appendRequestStatus(answered, 'decided', 'user', 'answer');
+                    } catch (error) {
+                        sendHookFailure(res, error);
+                        return;
+                    }
+                }
             }
             const seq = session.nextCommandSeq;
             session.nextCommandSeq += 1;
-            const command = { seq, at: new Date().toISOString(), type: body.type };
+            const command = {
+                seq,
+                at: new Date().toISOString(),
+                type: body.type,
+                commandId: body.commandId ?? null,
+            };
             if (body.type === 'permission-decision') {
                 command.requestId = body.requestId;
                 command.decision = body.decision;
@@ -1336,8 +1464,16 @@ export async function createRelay({
             if (commandHash !== null) {
                 session.commandIds.push({ id: body.commandId, hash: commandHash, seq });
             }
+            if (session.kind === 'managed') {
+                appendCommandStatus(session, body.commandId, 'accepted');
+                if (body.type === 'handoff') {
+                    appendCommandStatus(session, body.commandId, 'executed');
+                }
+            }
             persist();
-            sendJson(res, 201, { seq });
+            sendJson(res, session.kind === 'managed' ? 202 : 201, session.kind === 'managed'
+                ? { commandSeq: seq }
+                : { seq });
             return;
         }
 
@@ -1361,11 +1497,23 @@ export async function createRelay({
                 sendJson(res, 409, { error: 'session_closed' });
                 return;
             }
-            const body = await readBodyOrRespond(req, res);
+            let body = await readBodyOrRespond(req, res);
             if (!body) return;
             if (session.closedAt) {
                 sendJson(res, 409, { error: 'session_closed' });
                 return;
+            }
+            if (session.kind === 'managed') {
+                const parsed = parseManagedEnvelope(body, ['message']);
+                if (parsed.error) {
+                    sendJson(res, 400, { error: parsed.error });
+                    return;
+                }
+                if (parsed.envelope.relaySessionId !== session.id) {
+                    sendJson(res, 400, { error: 'invalid_relay_session_id' });
+                    return;
+                }
+                body = parsed.flat;
             }
             if (session.kind === 'managed' && session.localPresent) {
                 sendJson(res, 403, { error: 'control_denied' });
@@ -1387,7 +1535,9 @@ export async function createRelay({
                 const seen = session.messageIds.find((entry) => entry.id === body.commandId);
                 if (seen) {
                     if (seen.hash === messageHash) {
-                        sendJson(res, 200, { seq: seen.seq, duplicate: true });
+                        sendJson(res, 200, session.kind === 'managed'
+                            ? { commandSeq: seen.commandSeq ?? seen.seq, duplicate: true }
+                            : { seq: seen.seq, duplicate: true });
                     } else {
                         sendJson(res, 409, { error: 'command_id_conflict' });
                     }
@@ -1399,19 +1549,40 @@ export async function createRelay({
                 sendJson(res, 400, { error: 'invalid_message_content' });
                 return;
             }
-            const seq = session.nextMessageSeq;
+            const messageSeq = session.nextMessageSeq;
             session.nextMessageSeq += 1;
             session.messages.push({
-                seq,
+                seq: messageSeq,
                 role: 'user',
                 content: body.content,
+                commandId: body.commandId ?? null,
                 at: new Date().toISOString(),
             });
+            let commandSeq = null;
+            if (session.kind === 'managed') {
+                commandSeq = session.nextCommandSeq;
+                session.nextCommandSeq += 1;
+                session.commands.push({
+                    seq: commandSeq,
+                    at: new Date().toISOString(),
+                    type: 'message',
+                    commandId: body.commandId,
+                    messageSeq,
+                });
+                appendCommandStatus(session, body.commandId, 'accepted');
+            }
             if (messageHash !== null) {
-                session.messageIds.push({ id: body.commandId, hash: messageHash, seq });
+                session.messageIds.push({
+                    id: body.commandId,
+                    hash: messageHash,
+                    seq: messageSeq,
+                    commandSeq,
+                });
             }
             persist();
-            sendJson(res, 201, { seq });
+            sendJson(res, session.kind === 'managed' ? 202 : 201, session.kind === 'managed'
+                ? { commandSeq }
+                : { seq: messageSeq });
             return;
         }
 
@@ -1553,6 +1724,46 @@ export async function createRelay({
         };
     }
 
+    function taskSummary(session) {
+        const lastTurn = [...session.events].reverse()
+            .find((event) => event.type === 'turn-end') || null;
+        const lastOutput = [...session.events].reverse()
+            .find((event) => event.type === 'assistant-message')?.content || '';
+        const profileId = session.managedProfileId || session.provider?.id || null;
+        const model = session.managedModel || session.provider?.model || null;
+        const updatedAt = session.managedUpdatedAt
+            || session.events.at(-1)?.at
+            || session.createdAt;
+        return {
+            relaySessionId: session.id,
+            taskId: session.taskId,
+            kind: session.kind,
+            name: session.managedName,
+            project: session.managedCwd
+                ? { cwd: session.managedCwd, label: path.basename(session.managedCwd) }
+                : null,
+            profile: profileId ? { id: profileId, label: profileId, model } : null,
+            state: session.managedState,
+            lastTurn: lastTurn ? { status: lastTurn.status, at: lastTurn.at } : null,
+            reasonCode: session.managedReasonCode,
+            lastOutput: String(lastOutput).slice(0, 500),
+            pending: {
+                approval: session.pendingKind === 'permission',
+                question: session.pendingKind === 'question',
+            },
+            control: {
+                owner: session.controlOwner,
+                localPresent: session.localPresent,
+                revision: session.controlRevision,
+                canSend: !session.localPresent,
+                notificationsMuted: Boolean(session.localPresent),
+            },
+            freshness: { lastActivityAt: updatedAt, stale: false },
+            guard: hookStore.burstState(session.id),
+            updatedAt,
+        };
+    }
+
     function buildInbox() {
         const items = [];
         for (const session of sessions.values()) {
@@ -1586,19 +1797,23 @@ export async function createRelay({
                     dedupeKey: `request:${pending.requestId}`,
                 });
             }
+            const terminal = new Map();
             for (const statusEvent of session.events) {
                 if (statusEvent.type !== 'request-status'
-                    || (statusEvent.status !== 'expired' && statusEvent.status !== 'revoked')) {
+                    || !['decided', 'consumed', 'expired', 'revoked'].includes(statusEvent.status)) {
                     continue;
                 }
-                if (pending && pending.requestId === statusEvent.requestId) continue;
+                terminal.set(statusEvent.requestId, statusEvent);
+            }
+            for (const [requestId, statusEvent] of terminal) {
+                if (pending && pending.requestId === requestId) continue;
                 const kind = statusEvent.kind === 'question' ? 'question' : 'approval';
                 items.push({
-                    itemId: `inb_${statusEvent.requestId}_${statusEvent.status}`,
+                    itemId: `inb_${requestId}`,
                     kind,
                     relaySessionId: session.id,
                     taskId: session.taskId,
-                    requestId: statusEvent.requestId,
+                    requestId,
                     turnId: null,
                     eventId: `evt-${statusEvent.seq}`,
                     status: statusEvent.status,
@@ -1606,9 +1821,14 @@ export async function createRelay({
                     createdAt: statusEvent.at,
                     expiresAt: null,
                     task: managedTaskInfo(session),
-                    payload: { summary: statusEvent.status, risk: null, tool: null },
+                    payload: {
+                        summary: statusEvent.status,
+                        risk: null,
+                        tool: null,
+                        decision: statusEvent.decision || null,
+                    },
                     allowedActions: [],
-                    dedupeKey: `request:${statusEvent.requestId}:${statusEvent.status}`,
+                    dedupeKey: `request:${requestId}:${statusEvent.status}`,
                 });
             }
             const lastTurn = [...session.events].reverse().find((event) => event.type === 'turn-end');
@@ -1620,7 +1840,7 @@ export async function createRelay({
                     relaySessionId: session.id,
                     taskId: session.taskId,
                     requestId: null,
-                    turnId: null,
+                    turnId: kind === 'completion' ? `turn_${lastTurn.seq}` : null,
                     eventId: `evt-${lastTurn.seq}`,
                     status: 'event',
                     blockedAt: null,
@@ -1713,6 +1933,23 @@ export async function createRelay({
             actionFingerprint: request.actionFingerprint,
         });
         schedulePersist();
+    }
+
+    function appendCommandStatus(session, commandId, status, reason = null) {
+        if (!session || !commandId) return null;
+        const seq = session.nextEventSeq;
+        session.nextEventSeq += 1;
+        const event = {
+            seq,
+            at: new Date().toISOString(),
+            type: 'command-status',
+            commandId,
+            status,
+            reason,
+        };
+        session.events.push(event);
+        schedulePersist();
+        return event;
     }
 
     function appendManagedApproval(request) {
@@ -1834,10 +2071,11 @@ export async function createRelay({
         const next = Boolean(localPresent);
         if (session.localPresent === next) return true;
         session.localPresent = next;
-        if (next) {
-            session.controlOwner = 'computer';
-            session.controlRevision += 1;
-        }
+        // Presence and HookStore ownership must stay one source of truth.
+        const owner = next ? 'computer' : 'phone';
+        const binding = hookStore.setOwner(session.id, owner);
+        session.controlOwner = owner;
+        session.controlRevision = binding.revision;
         appendControlEvent(session);
         persist();
         return true;
@@ -1855,8 +2093,33 @@ export async function createRelay({
         if (messageSeq < session.workerMessageSeq || commandSeq < session.workerCommandSeq) {
             return false;
         }
+        const previousMessage = session.workerMessageSeq;
+        const previousCommand = session.workerCommandSeq;
         session.workerMessageSeq = messageSeq;
         session.workerCommandSeq = commandSeq;
+        for (const message of session.messages) {
+            if (message.seq > previousMessage && message.seq <= messageSeq && message.commandId) {
+                appendCommandStatus(session, message.commandId, 'consumed');
+            }
+        }
+        for (const command of session.commands) {
+            if (command.seq > previousCommand && command.seq <= commandSeq
+                && command.type === 'stop' && command.commandId) {
+                appendCommandStatus(session, command.commandId, 'executed');
+            }
+        }
+        persist();
+        return true;
+    }
+
+    function failManagedCommand(sessionId, commandSeq, reason = 'failed') {
+        const session = sessions.get(sessionId);
+        if (!session) return false;
+        const command = session.commands.find(
+            (item) => item.seq === commandSeq && item.commandId,
+        );
+        if (!command) return false;
+        appendCommandStatus(session, command.commandId, 'failed', reason);
         persist();
         return true;
     }
@@ -1901,6 +2164,7 @@ export async function createRelay({
         appendManagedEvent,
         readManagedInput,
         ackManagedInput,
+        failManagedCommand,
         setLocalPresence,
         isSessionClosed,
         stateFile,

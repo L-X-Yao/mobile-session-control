@@ -72,6 +72,7 @@ data class MscEvent(
     val localPresent: Boolean? = null,
     val revision: Long? = null,
     val decision: String? = null,
+    val commandId: String? = null,
 )
 
 class MscHttpException(val status: Int, message: String) : Exception(message)
@@ -126,7 +127,9 @@ internal class MscClient : TokenRenewalClient {
                 taskId = item.optString("taskId").ifEmpty { null },
                 name = item.optString("name").ifEmpty { null },
                 state = item.optString("state").ifEmpty { null },
-                profile = item.optString("profile").ifEmpty { null },
+                profile = item.optJSONObject("profile")?.optString("id")?.ifEmpty { null }
+                    ?: item.optString("profileId").ifEmpty { null }
+                    ?: item.optString("profile").ifEmpty { null },
                 model = item.optString("model").ifEmpty { null },
                 controlOwner = item.optJSONObject("control")?.optString("owner")?.ifEmpty { null },
                 controlRevision = item.optJSONObject("control")?.optLong("revision", 1) ?: 1,
@@ -166,7 +169,7 @@ internal class MscClient : TokenRenewalClient {
             null,
         )
         val minted = response.optString("clientToken").ifEmpty { error("invalid_client_token") }
-        return IssuedToken(minted, 0)
+        return IssuedToken(minted, response.optLong("tokenTtlMs", 0))
     }
 
     fun createSession(
@@ -227,6 +230,7 @@ internal class MscClient : TokenRenewalClient {
                 localPresent = if (item.has("localPresent")) item.optBoolean("localPresent") else null,
                 revision = if (item.has("revision")) item.optLong("revision") else null,
                 decision = item.optString("decision").ifEmpty { null },
+                commandId = item.optString("commandId").ifEmpty { null },
             )
         }
     }
@@ -245,7 +249,9 @@ internal class MscClient : TokenRenewalClient {
             "POST",
             JSONObject()
                 .put("commandId", UUID.randomUUID().toString())
-                .put("content", content)
+                .put("type", "message")
+                .put("relaySessionId", sessionId)
+                .put("payload", JSONObject().put("content", content))
                 .put("expectedRevision", expectedRevision),
         )
     }
@@ -259,13 +265,16 @@ internal class MscClient : TokenRenewalClient {
         nonce: String? = null,
         actionFingerprint: String? = null,
     ) {
+        val payload = JSONObject()
+            .put("requestId", requestId)
+            .put("decision", decision)
+        if (nonce != null) payload.put("nonce", nonce)
+        if (actionFingerprint != null) payload.put("actionFingerprint", actionFingerprint)
         val body = JSONObject()
             .put("commandId", UUID.randomUUID().toString())
             .put("type", "permission-decision")
-            .put("requestId", requestId)
-            .put("decision", decision)
-        if (nonce != null) body.put("nonce", nonce)
-        if (actionFingerprint != null) body.put("actionFingerprint", actionFingerprint)
+            .put("relaySessionId", sessionId)
+            .put("payload", payload)
         request(
             baseUrl,
             "/v1/sessions/$sessionId/commands",
@@ -310,8 +319,13 @@ internal class MscClient : TokenRenewalClient {
             JSONObject()
                 .put("commandId", UUID.randomUUID().toString())
                 .put("type", "question-answer")
-                .put("requestId", requestId)
-                .put("answers", answers),
+                .put("relaySessionId", sessionId)
+                .put(
+                    "payload",
+                    JSONObject()
+                        .put("requestId", requestId)
+                        .put("answers", answers),
+                ),
         )
     }
 
@@ -323,7 +337,9 @@ internal class MscClient : TokenRenewalClient {
             "POST",
             JSONObject()
                 .put("commandId", UUID.randomUUID().toString())
-                .put("type", "stop"),
+                .put("type", "stop")
+                .put("relaySessionId", sessionId)
+                .put("payload", JSONObject()),
         )
     }
 

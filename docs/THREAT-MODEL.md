@@ -47,7 +47,7 @@ listener or a cloud dependency.
 |---|---|
 | Hook token theft or replay | Hash-only storage, per-task token, single-use nonce/fingerprint decisions, TTL, expiry/revocation denied |
 | Risk under-classification | Deny-by-default Bash allow-list; task-scoped paths; compound, expansion, glob, unknown or unparseable Bash is high/computer-only; model cannot lower risk |
-| Fake or stale phone button | `allowedActions` computed at issue time; pinned owner; single pending request; decided/consumed lifecycle |
+| Fake or stale phone button | `allowedActions` computed at issue time; pinned owner; single-use decisions; decided/consumed lifecycle; burst freeze bounds repeated cards |
 | Phone input races the local writer | Presence heartbeat gates phone messages; Stop remains available; handoff increments control revision |
 | Device loss | Revocation clears pending decisions and client tokens for active and closed sessions, keeps the local task and hook, and requires re-pairing |
 | Managed config leaks into the real CLI | Dedicated per-profile `CLAUDE_CONFIG_DIR`; exact trust allowlist; no real-HOME fallback; task-scoped settings only |
@@ -61,7 +61,7 @@ listener or a cloud dependency.
 | Threat | Control |
 |---|---|
 | Wrong role token used on an endpoint | Per-session client/worker checks; 401/403; pair/manager collision rejected |
-| Duplicate or stale permission decision | Single pending request; session-wide unique IDs; 409 on stale/reused decisions |
+| Duplicate or stale permission decision | Each request is single-use; session-wide unique IDs; 409 on stale/reused decisions |
 | Oversized/malformed child output | 256 KiB JSONL cap, invalid-event rejection, assistant/detail bounds |
 | Unshowable tool approval | Unknown/MCP and missing-detail tools are denied without a card; read-only name-only tools are explicitly listed |
 | Secret leakage in approval detail | Allowlisted fields, control-character neutralization, common secret redaction, size/truncation flags |
