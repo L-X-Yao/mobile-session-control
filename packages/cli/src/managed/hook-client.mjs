@@ -74,14 +74,22 @@ async function requestJson(fetchImpl, url, options) {
     return { response, body };
 }
 
-function decisionOutput(decision, reason) {
-    return {
+function decisionOutput(decision, reason, input, answers = null) {
+    const allow = decision === 'allow_once' || decision === 'answer';
+    const output = {
         hookSpecificOutput: {
             hookEventName: 'PreToolUse',
-            permissionDecision: decision === 'allow_once' ? 'allow' : 'deny',
+            permissionDecision: allow ? 'allow' : 'deny',
             permissionDecisionReason: reason || 'msc decision',
         },
     };
+    if (decision === 'answer') {
+        output.hookSpecificOutput.updatedInput = {
+            ...input.tool_input,
+            answers: answers || {},
+        };
+    }
+    return output;
 }
 
 export async function runHook({
@@ -138,7 +146,12 @@ export async function runHook({
         if (polled.response.status === 200 && polled.body
             && typeof polled.body.status === 'string') {
             if (polled.body.status === 'consumed' || polled.body.status === 'decided') {
-                return decisionOutput(polled.body.decision, polled.body.reason);
+                return decisionOutput(
+                    polled.body.decision,
+                    polled.body.reason,
+                    input,
+                    polled.body.answers,
+                );
             }
             if (polled.body.status === 'expired' || polled.body.status === 'revoked') {
                 return decisionOutput('deny', polled.body.status);

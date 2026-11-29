@@ -150,6 +150,40 @@ test('hook fails closed when the relay is missing or rejects the request', async
     }), /MSC_HOOK_RELAY_NOT_CONFIGURED/);
 });
 
+test('question answers return updatedInput for AskUserQuestion', async (t) => {
+    const { root } = makeRoot(t);
+    const questionInput = JSON.stringify({
+        session_id: 'native-uuid',
+        tool_name: 'AskUserQuestion',
+        tool_use_id: 'toolu_q',
+        tool_input: {
+            questions: [{
+                question: 'Pick one',
+                options: [{ label: 'A' }, { label: 'B' }],
+                multiSelect: false,
+            }],
+        },
+    });
+    const result = await runHook({
+        taskRoot: root,
+        stdinText: questionInput,
+        fetchImpl: async (url, options) => (options.method === 'POST'
+            ? response(201, { requestId: 'dec_abcdef0123456789', actionFingerprint: 'sha256:abc' })
+            : response(200, {
+                status: 'consumed',
+                decision: 'answer',
+                answers: { 'Pick one': 'A' },
+            })),
+        randomBytes: () => Buffer.from('f'.repeat(16)),
+        now: () => 0,
+        timeoutMs: 1000,
+        pollMs: 0,
+    });
+    assert.equal(result.hookSpecificOutput.permissionDecision, 'allow');
+    assert.deepEqual(result.hookSpecificOutput.updatedInput.answers, { 'Pick one': 'A' });
+    assert.equal(result.hookSpecificOutput.updatedInput.questions[0].question, 'Pick one');
+});
+
 test('runHookMain writes one hook JSON object and returns zero', async (t) => {
     const { root } = makeRoot(t);
     let out = '';

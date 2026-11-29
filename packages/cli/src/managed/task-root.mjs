@@ -8,7 +8,7 @@ import path from 'node:path';
 export const TASK_VERSION = 1;
 export const TASK_ID_RE = /^tsk_[a-f0-9]{16,64}$/;
 export const PROFILE_ID_RE = /^[a-z][a-z0-9-]{1,31}$/;
-const HOOK_MATCHER = 'Bash|Write|Edit|NotebookEdit|mcp__.*';
+const HOOK_MATCHER = 'Bash|Write|Edit|NotebookEdit|AskUserQuestion|mcp__.*';
 const HOOK_TIMEOUT_SECONDS = 960;
 
 function fail(code) {

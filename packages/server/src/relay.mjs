@@ -1222,6 +1222,18 @@ export async function createRelay({
                 sendJson(res, 409, { error: 'permission_not_pending' });
                 return;
             }
+            if (body.type === 'question-answer' && session.kind === 'managed') {
+                try {
+                    const answered = hookStore.answerQuestion({
+                        requestId: body.requestId,
+                        answers: body.answers,
+                    });
+                    appendRequestStatus(answered, 'decided', 'user', 'answer');
+                } catch (error) {
+                    sendHookFailure(res, error);
+                    return;
+                }
+            }
             if (body.type === 'question-answer') {
                 if (session.pendingPermission !== body.requestId
                     || session.pendingKind !== 'question') {
@@ -1577,7 +1589,7 @@ export async function createRelay({
             at: new Date().toISOString(),
             type: 'request-status',
             requestId: request.requestId,
-            kind: 'permission',
+            kind: request.kind || 'permission',
             status,
             decision,
             actor,
@@ -1592,10 +1604,11 @@ export async function createRelay({
         if (session.closedAt) throw Object.assign(new Error('session_closed'), { code: 'session_closed' });
         const seq = session.nextEventSeq;
         session.nextEventSeq += 1;
+        const question = request.kind === 'question';
         const event = {
             seq,
             at: new Date().toISOString(),
-            type: 'permission-request',
+            type: question ? 'question-request' : 'permission-request',
             requestId: request.requestId,
             tool: request.tool,
             detail: request.action?.command || request.tool,
@@ -1605,19 +1618,20 @@ export async function createRelay({
             pinnedOwner: request.pinnedOwner,
             allowedActions: request.allowedActions,
             nonce: request.nonce,
+            questions: question ? request.questions : undefined,
             status: 'pending',
             expiresAt: request.expiresAt,
         };
         session.events.push(event);
         session.pendingPermission = request.requestId;
-        session.pendingKind = 'permission';
+        session.pendingKind = question ? 'question' : 'permission';
         session.seenPermissions.add(request.requestId);
-        session.managedState = 'waiting_approval';
+        session.managedState = question ? 'waiting_input' : 'waiting_approval';
         session.managedUpdatedAt = new Date().toISOString();
         appendRequestStatus(request, 'issued', 'system');
         notifyPush({
             type: 'approval',
-            kind: 'permission',
+            kind: question ? 'question' : 'permission',
             sessionId: session.id,
             requestId: request.requestId,
         });
@@ -1737,7 +1751,8 @@ export async function createRelay({
         if (!session) return;
         session.pendingPermission = null;
         session.pendingKind = null;
-        if (session.managedState === 'waiting_approval') session.managedState = 'running';
+        if (session.managedState === 'waiting_approval'
+            || session.managedState === 'waiting_input') session.managedState = 'running';
         session.managedUpdatedAt = new Date().toISOString();
         schedulePersist();
     }

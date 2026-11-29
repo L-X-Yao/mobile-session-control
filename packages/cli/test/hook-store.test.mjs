@@ -178,6 +178,36 @@ test('high-risk Bash cannot be phone-allowed, but the computer can allow it', (t
     }).decision, 'allow_once');
 });
 
+test('AskUserQuestion is answered rather than allowed', (t) => {
+    const { store, cwd } = makeStore(t);
+    const request = store.createRequest({
+        token: TOKEN,
+        sessionId: SESSION,
+        nativeSessionId: 'native-uuid',
+        toolUseId: 'toolu_question',
+        tool: 'AskUserQuestion',
+        action: {
+            questions: [{
+                question: 'Pick one',
+                options: [{ label: 'A' }, { label: 'B' }],
+                multiSelect: false,
+            }],
+        },
+        nonce: 'q'.repeat(16),
+    });
+    assert.equal(request.kind, 'question');
+    assert.equal(request.risk, 'question');
+    assert.deepEqual(request.allowedActions, ['answer']);
+    const answered = store.answerQuestion({
+        requestId: request.requestId,
+        answers: { 'Pick one': 'A' },
+    });
+    assert.equal(answered.decision, 'answer');
+    const polled = store.poll({ token: TOKEN, requestId: request.requestId, nonce: request.nonce });
+    assert.equal(polled.decision, 'answer');
+    assert.deepEqual(polled.answers, { 'Pick one': 'A' });
+});
+
 test('MCP tools, outside paths and unparseable Bash are never auto', () => {
     const cwd = '/tmp/task';
     assert.equal(classifyRisk({

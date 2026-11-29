@@ -16,6 +16,7 @@ import { ManagedInputBridge } from '../packages/cli/src/managed/input-bridge.mjs
 const ROOT = path.resolve('.local/e2e-managed');
 const CLAUDE = process.env.MSC_E2E_CLAUDE || findClaude();
 const MODEL = process.env.MSC_E2E_MODEL || 'claude-sonnet-5';
+const QUESTION_MODE = process.env.MSC_E2E_QUESTION === '1';
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 function findClaude() {
@@ -78,7 +79,19 @@ async function main() {
     const target = path.join(run, 'tool-target');
     const provider = await createFakeProvider({
         marker: 'E2E-OK',
-        toolUse: { name: 'Bash', input: { command: `touch '${target}'` } },
+        toolUse: QUESTION_MODE
+            ? {
+                name: 'AskUserQuestion',
+                input: {
+                    questions: [{
+                        question: 'Pick one',
+                        header: 'Pick',
+                        options: [{ label: 'A', description: 'first' }, { label: 'B', description: 'second' }],
+                        multiSelect: false,
+                    }],
+                },
+            }
+            : { name: 'Bash', input: { command: `touch '${target}'` } },
         toolUseMinToolCount: 1,
     });
     const relay = await createRelay({ port: 0 });
@@ -164,29 +177,37 @@ async function main() {
         });
         registry.start();
 
-        const approval = await waitFor('permission request', async () => {
+        const requestType = QUESTION_MODE ? 'question-request' : 'permission-request';
+        const approval = await waitFor(QUESTION_MODE ? 'question request' : 'permission request', async () => {
             const events = await json(`${relay.url}/v1/sessions/${sessionId}/events?after=0`, {
                 headers: { authorization: `Bearer ${clientToken}` },
             });
-            return (events.body?.events || []).find((event) => event.type === 'permission-request');
+            return (events.body?.events || []).find((event) => event.type === requestType);
         });
-        console.log('approval', approval.requestId, approval.risk, approval.allowedActions);
+        console.log('request', approval.requestId, approval.risk, approval.allowedActions);
+        const command = QUESTION_MODE
+            ? {
+                type: 'question-answer',
+                requestId: approval.requestId,
+                answers: { 'Pick one': 'A' },
+            }
+            : {
+                type: 'permission-decision',
+                requestId: approval.requestId,
+                nonce: approval.nonce,
+                actionFingerprint: approval.actionFingerprint,
+                decision: 'allow',
+            };
         const decided = await json(`${relay.url}/v1/sessions/${sessionId}/commands`, {
             method: 'POST',
             headers: {
                 authorization: `Bearer ${clientToken}`,
                 'content-type': 'application/json',
             },
-            body: JSON.stringify({
-                type: 'permission-decision',
-                requestId: approval.requestId,
-                nonce: approval.nonce,
-                actionFingerprint: approval.actionFingerprint,
-                decision: 'allow',
-            }),
+            body: JSON.stringify(command),
         });
         if (decided.status !== 201) throw new Error(`decision ${decided.status} ${JSON.stringify(decided.body)}`);
-        await waitFor('tool target', async () => fs.existsSync(target));
+        if (!QUESTION_MODE) await waitFor('tool target', async () => fs.existsSync(target));
         await waitFor('turn end', async () => {
             const events = await json(`${relay.url}/v1/sessions/${sessionId}/events?after=0`, {
                 headers: { authorization: `Bearer ${clientToken}` },
@@ -194,24 +215,26 @@ async function main() {
             return (events.body?.events || []).find((event) => event.type === 'turn-end'
                 && event.status === 'completed');
         });
-        const message = await json(`${relay.url}/v1/sessions/${sessionId}/messages`, {
-            method: 'POST',
-            headers: {
-                authorization: `Bearer ${clientToken}`,
-                'content-type': 'application/json',
-            },
-            body: JSON.stringify({
-                content: 'E2E-MSG',
-                expectedRevision: relay.sessions.get(sessionId).controlRevision,
-            }),
-        });
-        if (message.status !== 201) throw new Error(`message ${message.status}`);
-        await waitFor('second turn end', async () => {
-            const events = await json(`${relay.url}/v1/sessions/${sessionId}/events?after=0`, {
-                headers: { authorization: `Bearer ${clientToken}` },
+        if (!QUESTION_MODE) {
+            const message = await json(`${relay.url}/v1/sessions/${sessionId}/messages`, {
+                method: 'POST',
+                headers: {
+                    authorization: `Bearer ${clientToken}`,
+                    'content-type': 'application/json',
+                },
+                body: JSON.stringify({
+                    content: 'E2E-MSG',
+                    expectedRevision: relay.sessions.get(sessionId).controlRevision,
+                }),
             });
-            return (events.body?.events || []).filter((event) => event.type === 'turn-end').length >= 2;
-        });
+            if (message.status !== 201) throw new Error(`message ${message.status}`);
+            await waitFor('second turn end', async () => {
+                const events = await json(`${relay.url}/v1/sessions/${sessionId}/events?after=0`, {
+                    headers: { authorization: `Bearer ${clientToken}` },
+                });
+                return (events.body?.events || []).filter((event) => event.type === 'turn-end').length >= 2;
+            });
+        }
         if (registry) registry.stop();
         if (input) input.close();
         stopManagedTask({ claudePath: CLAUDE, env, cwd: work, shortId });

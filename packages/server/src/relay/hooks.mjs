@@ -71,6 +71,7 @@ function classifyBash(command) {
 
 export function classifyRisk({ tool, action, cwd }) {
     if (typeof tool !== 'string' || tool.length === 0) return 'high';
+    if (tool === 'AskUserQuestion') return 'question';
     if (tool.startsWith('mcp__')) return 'trust_boundary';
     if (tool === 'Bash') return classifyBash(action?.command);
     if (READ_TOOLS.has(tool)) {
@@ -88,6 +89,9 @@ export function classifyRisk({ tool, action, cwd }) {
 
 export function allowedActionsFor(risk, pinnedOwner) {
     if (risk === 'auto') return [];
+    if (risk === 'question') {
+        return pinnedOwner === 'phone' ? ['answer'] : [];
+    }
     if (pinnedOwner === 'phone') {
         return risk === 'medium'
             ? ['allow_once', 'deny', 'stop', 'handoff']
@@ -224,6 +228,7 @@ export class HookStore {
 
         const requestId = `dec_${crypto.randomBytes(16).toString('hex')}`;
         const risk = classifyRisk({ tool, action, cwd: task.cwd });
+        const kind = risk === 'question' ? 'question' : 'permission';
         const request = {
             requestId,
             sessionId: task.sessionId,
@@ -232,6 +237,8 @@ export class HookStore {
             toolUseId,
             tool,
             action,
+            kind,
+            questions: kind === 'question' ? action.questions : null,
             nonce,
             risk,
             status: 'pending',
@@ -248,7 +255,7 @@ export class HookStore {
             lifecycle: [],
         };
 
-        if (risk !== 'auto') {
+        if (risk !== 'auto' && risk !== 'question') {
             const burst = this.bursts.get(task.sessionId) || { start: this.now(), count: 0 };
             if (this.now() - burst.start >= this.burstWindowMs) {
                 burst.start = this.now();
@@ -304,6 +311,7 @@ export class HookStore {
                 requestId: request.requestId,
                 decision: request.decision,
                 reason: request.reason,
+                answers: request.answers ?? null,
                 actionFingerprint: request.actionFingerprint,
             };
         }
@@ -332,6 +340,23 @@ export class HookStore {
         request.actor = 'computer';
         request.reason = reason;
         this.record(request, 'decided', 'computer');
+        return this.publicRequest(request);
+    }
+
+    answerQuestion({ requestId, answers }) {
+        const request = this.getRequest(requestId);
+        if (request.kind !== 'question') fail('question_not_pending', 409);
+        if (request.status !== 'pending') fail('decision_not_pending', 409);
+        if (request.pinnedOwner !== 'phone') fail('decision_owner_mismatch', 403);
+        if (!answers || typeof answers !== 'object' || Array.isArray(answers)
+            || Object.keys(answers).length === 0) {
+            fail('invalid_answers');
+        }
+        request.status = 'decided';
+        request.decision = 'answer';
+        request.answers = answers;
+        request.actor = 'user';
+        this.record(request, 'decided', 'user');
         return this.publicRequest(request);
     }
 

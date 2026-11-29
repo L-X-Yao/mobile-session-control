@@ -128,6 +128,59 @@ test('managed hook request, phone allow and consumed poll', async (t) => {
     assert.deepEqual(statuses, ['issued', 'decided', 'consumed']);
 });
 
+test('managed AskUserQuestion is answered over the command stream', async (t) => {
+    const { relay, sessionId, clientToken, hookToken } = await setup(t);
+    const created = await json(`${relay.url}/v1/hooks/requests`, {
+        method: 'POST',
+        headers: {
+            authorization: `Bearer ${hookToken}`,
+            'content-type': 'application/json',
+        },
+        body: JSON.stringify(hookBody(sessionId, {
+            tool: 'AskUserQuestion',
+            toolUseId: 'toolu_question',
+            action: {
+                questions: [{
+                    question: 'Pick one',
+                    options: [{ label: 'A' }, { label: 'B' }],
+                    multiSelect: false,
+                }],
+            },
+            nonce: 'q'.repeat(16),
+        })),
+    });
+    assert.equal(created.status, 201);
+    assert.equal(created.body.kind, 'question');
+    assert.deepEqual(created.body.allowedActions, ['answer']);
+
+    const events = await json(`${relay.url}/v1/sessions/${sessionId}/events?after=0`, {
+        headers: { authorization: `Bearer ${clientToken}` },
+    });
+    assert.ok(events.body.events.some((event) => event.type === 'question-request'
+        && event.requestId === created.body.requestId));
+
+    const answered = await json(`${relay.url}/v1/sessions/${sessionId}/commands`, {
+        method: 'POST',
+        headers: {
+            authorization: `Bearer ${clientToken}`,
+            'content-type': 'application/json',
+        },
+        body: JSON.stringify({
+            type: 'question-answer',
+            requestId: created.body.requestId,
+            answers: { 'Pick one': 'A' },
+        }),
+    });
+    assert.equal(answered.status, 201);
+    const consumed = await json(
+        `${relay.url}/v1/hooks/requests/${created.body.requestId}?nonce=${'q'.repeat(16)}`,
+        { headers: { authorization: `Bearer ${hookToken}` } },
+    );
+    assert.equal(consumed.status, 200);
+    assert.equal(consumed.body.decision, 'answer');
+    assert.deepEqual(consumed.body.answers, { 'Pick one': 'A' });
+});
+
 test('managed high-risk Bash rejects phone allow but accepts a local decision', async (t) => {
     const { relay, cwd, sessionId, clientToken, hookToken } = await setup(t);
     const created = await json(`${relay.url}/v1/hooks/requests`, {
