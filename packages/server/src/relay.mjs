@@ -821,6 +821,12 @@ export async function createRelay({
                         sendJson(res, 202, result);
                         return;
                     }
+                    appendRequestStatus(
+                        request,
+                        result.status,
+                        request.actor || 'system',
+                        result.decision || null,
+                    );
                     clearManagedApproval(request.requestId);
                     sendJson(res, 200, result);
                 } catch (error) {
@@ -837,6 +843,7 @@ export async function createRelay({
                         requestId: parts[3],
                         ...body,
                     });
+                    appendRequestStatus(request, 'decided', 'computer', request.decision);
                     sendJson(res, 200, request);
                 } catch (error) {
                     sendHookFailure(res, error);
@@ -1196,13 +1203,14 @@ export async function createRelay({
                     return;
                 }
                 try {
-                    hookStore.decidePhone({
+                    const decided = hookStore.decidePhone({
                         requestId: body.requestId,
                         nonce: body.nonce,
                         actionFingerprint: body.actionFingerprint,
                         decision: body.decision === 'allow' ? 'allow_once' : body.decision,
                         reason: body.reason ?? null,
                     });
+                    appendRequestStatus(decided, 'decided', 'user', decided.decision);
                 } catch (error) {
                     sendHookFailure(res, error);
                     return;
@@ -1553,6 +1561,25 @@ export async function createRelay({
         sendJson(res, status, { error: error?.code || 'invalid_hook_request' });
     }
 
+    function appendRequestStatus(request, status, actor, decision = null) {
+        const session = sessions.get(request.sessionId);
+        if (!session) return;
+        const seq = session.nextEventSeq;
+        session.nextEventSeq += 1;
+        session.events.push({
+            seq,
+            at: new Date().toISOString(),
+            type: 'request-status',
+            requestId: request.requestId,
+            kind: 'permission',
+            status,
+            decision,
+            actor,
+            actionFingerprint: request.actionFingerprint,
+        });
+        schedulePersist();
+    }
+
     function appendManagedApproval(request) {
         const session = sessions.get(request.sessionId);
         if (!session) throw Object.assign(new Error('session_not_found'), { code: 'session_not_found' });
@@ -1581,6 +1608,7 @@ export async function createRelay({
         session.seenPermissions.add(request.requestId);
         session.managedState = 'waiting_approval';
         session.managedUpdatedAt = new Date().toISOString();
+        appendRequestStatus(request, 'issued', 'system');
         notifyPush({
             type: 'approval',
             kind: 'permission',

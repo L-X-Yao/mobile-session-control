@@ -69,6 +69,7 @@ data class MscEvent(
     val owner: String? = null,
     val localPresent: Boolean? = null,
     val revision: Long? = null,
+    val decision: String? = null,
 )
 
 class MscHttpException(val status: Int, message: String) : Exception(message)
@@ -222,6 +223,7 @@ internal class MscClient : TokenRenewalClient {
                 owner = item.optString("owner").ifEmpty { null },
                 localPresent = if (item.has("localPresent")) item.optBoolean("localPresent") else null,
                 revision = if (item.has("revision")) item.optLong("revision") else null,
+                decision = item.optString("decision").ifEmpty { null },
             )
         }
     }

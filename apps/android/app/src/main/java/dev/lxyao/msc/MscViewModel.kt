@@ -251,10 +251,15 @@ class MscViewModel(application: Application) : AndroidViewModel(application) {
                         }
                     }
                     val control = events.lastOrNull { it.type == "control-changed" }
+                    val resolved = events.filter {
+                        it.type == "request-status" &&
+                            it.status in setOf("decided", "consumed", "expired", "revoked")
+                    }.mapNotNull { it.requestId }
                     _state.update {
                         it.copy(
                             events = it.events + events,
                             status = status,
+                            decidedRequests = it.decidedRequests + resolved,
                             active = if (control != null) {
                                 it.active?.copy(
                                     controlOwner = control.owner,

@@ -117,6 +117,15 @@ test('managed hook request, phone allow and consumed poll', async (t) => {
         { headers: { authorization: `Bearer ${hookToken}` } },
     );
     assert.equal(replay.status, 409);
+
+    const lifecycle = await json(`${relay.url}/v1/sessions/${sessionId}/events?after=0`, {
+        headers: { authorization: `Bearer ${clientToken}` },
+    });
+    const statuses = lifecycle.body.events
+        .filter((event) => event.type === 'request-status'
+            && event.requestId === created.body.requestId)
+        .map((event) => event.status);
+    assert.deepEqual(statuses, ['issued', 'decided', 'consumed']);
 });
 
 test('managed high-risk Bash rejects phone allow but accepts a local decision', async (t) => {
