@@ -173,6 +173,80 @@ test('managed high-risk Bash rejects phone allow but accepts a local decision', 
     assert.equal(consumed.body.decision, 'allow_once');
 });
 
+test('pending hook state survives a relay restart', async (t) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'msc-hook-state-'));
+    const stateFile = path.join(dir, 'state.json');
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'msc-hook-state-cwd-'));
+    t.after(() => fs.rmSync(cwd, { recursive: true, force: true }));
+    let relay = await createRelay({ port: 0, stateFile });
+    const created = await json(`${relay.url}/v1/sessions`, {
+        method: 'POST',
+        headers: {
+            authorization: `Bearer ${relay.managerToken}`,
+            'content-type': 'application/json',
+        },
+        body: JSON.stringify({
+            provider: {
+                id: 'native-test',
+                model: 'test-model',
+                effort: 'low',
+                transport: 'anthropic-compatible-sse',
+            },
+        }),
+    });
+    const { sessionId, clientToken } = created.body;
+    const hookToken = 'f'.repeat(64);
+    relay.registerManagedTask({
+        sessionId,
+        taskId: 'tsk_ffffffffffffffff',
+        hookToken,
+        cwd,
+    });
+    const request = await json(`${relay.url}/v1/hooks/requests`, {
+        method: 'POST',
+        headers: {
+            authorization: `Bearer ${hookToken}`,
+            'content-type': 'application/json',
+        },
+        body: JSON.stringify(hookBody(sessionId, {
+            action: { file_path: path.join(cwd, 'a.txt') },
+            nonce: 'r'.repeat(16),
+        })),
+    });
+    assert.equal(request.status, 201);
+    await relay.close();
+
+    relay = await createRelay({ port: 0, stateFile });
+    t.after(() => relay.close());
+    const pending = await json(
+        `${relay.url}/v1/hooks/requests/${request.body.requestId}?nonce=${'r'.repeat(16)}`,
+        { headers: { authorization: `Bearer ${hookToken}` } },
+    );
+    assert.equal(pending.status, 202);
+    const decided = await json(`${relay.url}/v1/sessions/${sessionId}/commands`, {
+        method: 'POST',
+        headers: {
+            authorization: `Bearer ${clientToken}`,
+            'content-type': 'application/json',
+        },
+        body: JSON.stringify({
+            type: 'permission-decision',
+            requestId: request.body.requestId,
+            nonce: 'r'.repeat(16),
+            actionFingerprint: request.body.actionFingerprint,
+            decision: 'allow',
+        }),
+    });
+    assert.equal(decided.status, 201);
+    const consumed = await json(
+        `${relay.url}/v1/hooks/requests/${request.body.requestId}?nonce=${'r'.repeat(16)}`,
+        { headers: { authorization: `Bearer ${hookToken}` } },
+    );
+    assert.equal(consumed.status, 200);
+    assert.equal(consumed.body.decision, 'allow_once');
+});
+
 test('hook routes reject a bad token and do not expose nonce to a wrong session', async (t) => {
     const { relay, cwd, sessionId, hookToken } = await setup(t);
     const bad = await json(`${relay.url}/v1/hooks/requests`, {

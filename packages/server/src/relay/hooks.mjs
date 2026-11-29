@@ -372,4 +372,84 @@ export class HookStore {
     listEvents() {
         return this.events.slice();
     }
+
+    serialize() {
+        return {
+            version: 1,
+            tasks: [...this.tasksBySession.values()].map((task) => ({ ...task })),
+            requests: [...this.requests.values()].map((request) => ({ ...request })),
+            events: this.events.map((event) => ({ ...event })),
+            bursts: [...this.bursts.entries()].map(([sessionId, burst]) => ({
+                sessionId, ...burst,
+            })),
+        };
+    }
+
+    load(data) {
+        if (!data || data.version !== 1 || !Array.isArray(data.tasks)
+            || !Array.isArray(data.requests) || !Array.isArray(data.events)
+            || !Array.isArray(data.bursts)) {
+            fail('HOOK_STATE_INVALID');
+        }
+        const tasksByToken = new Map();
+        const tasksBySession = new Map();
+        for (const raw of data.tasks) {
+            if (!raw || typeof raw !== 'object'
+                || typeof raw.sessionId !== 'string' || typeof raw.taskId !== 'string'
+                || typeof raw.tokenHash !== 'string' || !/^[a-f0-9]{64}$/.test(raw.tokenHash)
+                || typeof raw.cwd !== 'string' || !path.isAbsolute(raw.cwd)
+                || (raw.owner !== 'phone' && raw.owner !== 'computer' && raw.owner !== 'none')
+                || !Number.isSafeInteger(raw.revision) || raw.revision < 1
+                || typeof raw.revoked !== 'boolean') {
+                fail('HOOK_STATE_INVALID');
+            }
+            const task = {
+                sessionId: raw.sessionId,
+                taskId: raw.taskId,
+                tokenHash: raw.tokenHash,
+                cwd: raw.cwd,
+                owner: raw.owner,
+                revision: raw.revision,
+                revoked: raw.revoked,
+            };
+            tasksByToken.set(task.tokenHash, task);
+            tasksBySession.set(task.sessionId, task);
+        }
+        const requests = new Map();
+        for (const raw of data.requests) {
+            if (!raw || typeof raw !== 'object'
+                || typeof raw.requestId !== 'string' || typeof raw.sessionId !== 'string'
+                || !raw.sessionId || !raw.requestId
+                || !['pending', 'decided', 'consumed', 'expired', 'revoked'].includes(raw.status)
+                || !Array.isArray(raw.allowedActions) || !Array.isArray(raw.lifecycle)) {
+                fail('HOOK_STATE_INVALID');
+            }
+            if (raw.status === 'pending' && !tasksBySession.has(raw.sessionId)) {
+                fail('HOOK_STATE_INVALID');
+            }
+            requests.set(raw.requestId, { ...raw });
+        }
+        const events = data.events.map((event) => {
+            if (!event || typeof event !== 'object' || typeof event.requestId !== 'string'
+                || typeof event.status !== 'string') {
+                fail('HOOK_STATE_INVALID');
+            }
+            return { ...event };
+        });
+        const bursts = new Map();
+        for (const raw of data.bursts) {
+            if (!raw || typeof raw.sessionId !== 'string'
+                || !Number.isSafeInteger(raw.start) || !Number.isSafeInteger(raw.count)
+                || raw.count < 0) {
+                fail('HOOK_STATE_INVALID');
+            }
+            bursts.set(raw.sessionId, { start: raw.start, count: raw.count });
+        }
+        this.tasksByToken = tasksByToken;
+        this.tasksBySession = tasksBySession;
+        this.requests = requests;
+        this.events = events;
+        this.bursts = bursts;
+        return this;
+    }
 }

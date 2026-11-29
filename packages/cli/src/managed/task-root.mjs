@@ -70,6 +70,7 @@ export function taskPaths(stateHome, taskId) {
         hookSettings: path.join(root, 'hooks', 'settings.json'),
         presenceFile: path.join(root, 'presence.json'),
         logsDir: path.join(root, 'logs'),
+        tmpDir: path.join(root, 'tmp'),
     };
 }
 
@@ -113,6 +114,7 @@ export function createTaskRoot({
     ensurePrivateDir(paths.root);
     ensurePrivateDir(path.join(paths.root, 'hooks'));
     ensurePrivateDir(paths.logsDir);
+    ensurePrivateDir(paths.tmpDir);
 
     const createdAt = now.toISOString();
     const task = {

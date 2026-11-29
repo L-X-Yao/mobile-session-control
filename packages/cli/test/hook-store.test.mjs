@@ -273,6 +273,31 @@ test('revocation invalidates pending requests and the hook token', (t) => {
     assert.throws(() => store.authenticate(TOKEN), /hook_unauthorized/);
 });
 
+test('hook state serializes without the raw token and restores pending requests', (t) => {
+    const { store, cwd } = makeStore(t);
+    const request = create(store, { cwd });
+    const serialized = store.serialize();
+    const text = JSON.stringify(serialized);
+    assert.equal(text.includes(TOKEN), false);
+    assert.match(text, /[a-f0-9]{64}/);
+    const restored = new HookStore({ now: () => 1_000_000 });
+    restored.load(serialized);
+    assert.equal(restored.authenticate(TOKEN).sessionId, SESSION);
+    const pending = restored.poll({
+        token: TOKEN, requestId: request.requestId, nonce: request.nonce,
+    });
+    assert.equal(pending.status, 'pending');
+    restored.decidePhone({
+        requestId: request.requestId,
+        nonce: request.nonce,
+        actionFingerprint: request.actionFingerprint,
+        decision: 'allow_once',
+    });
+    assert.equal(restored.poll({
+        token: TOKEN, requestId: request.requestId, nonce: request.nonce,
+    }).decision, 'allow_once');
+});
+
 test('action fingerprints are canonical across key order', () => {
     const a = actionFingerprint({
         sessionId: SESSION,

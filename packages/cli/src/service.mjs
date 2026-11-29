@@ -18,7 +18,11 @@ import {
     phase9ProviderCatalog,
 } from './session/real-host.mjs';
 import { createNativeRuntime } from './native/runtime.mjs';
-import { validateNativeProfiles } from './native/profiles.mjs';
+import {
+    profileProviderEnv, readProfileKey, validateNativeProfiles,
+} from './native/profiles.mjs';
+import { resolveStateHome } from './managed/task-root.mjs';
+import { ManagedRegistry } from './managed/registry.mjs';
 
 const FAKE_HOST = fileURLToPath(new URL('./testing/fake-session-host.mjs', import.meta.url));
 const WEB_DIR = fileURLToPath(new URL('../../../apps/web', import.meta.url));
@@ -100,6 +104,27 @@ function validateNativeConfig(value) {
         limit: integerOption(value.limit, 'NATIVE_LIMIT', 1, 200) ?? 20,
         refreshMs: integerOption(value.refreshMs, 'NATIVE_REFRESH_MS', 1000, 300000) ?? 30000,
         profiles: validateNativeProfiles(value.profiles, { home }),
+    };
+}
+
+function managedEnvForTask({ profile, task, stateHome, nativeHome }) {
+    const configDir = path.join(stateHome, 'claude-config', profile.id);
+    fs.mkdirSync(configDir, { recursive: true, mode: 0o700 });
+    fs.chmodSync(configDir, 0o700);
+    const tmp = path.join(stateHome, 'tasks', task.taskId, 'tmp');
+    fs.mkdirSync(tmp, { recursive: true, mode: 0o700 });
+    fs.chmodSync(tmp, 0o700);
+    return {
+        HOME: nativeHome,
+        PATH: process.env.PATH || '/usr/local/bin:/usr/bin:/bin',
+        TMPDIR: tmp,
+        CLAUDE_CONFIG_DIR: configDir,
+        ...profileProviderEnv(profile, readProfileKey(profile)),
+        DISABLE_TELEMETRY: '1',
+        DISABLE_ERROR_REPORTING: '1',
+        DISABLE_AUTOUPDATER: '1',
+        CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1',
+        CLAUDE_CODE_DISABLE_OFFICIAL_MARKETPLACE_AUTOINSTALL: '1',
     };
 }
 
@@ -328,6 +353,7 @@ export async function runService(config) {
     }
     let relay = null;
     let manager = null;
+    let managedRegistry = null;
     try {
         relay = await createRelay({
             port: config.port,
@@ -353,6 +379,31 @@ export async function runService(config) {
             pollMs: config.pollMs,
             onLog: (message) => log(`manager: ${message}`),
         });
+        if (config.native?.profiles?.length && config.native.claudePath) {
+            const stateHome = resolveStateHome();
+            const profiles = new Map(config.native.profiles.map((profile) => [profile.id, profile]));
+            managedRegistry = new ManagedRegistry({
+                stateHome,
+                relayUrl: relay.url,
+                managerToken: relay.managerToken,
+                claudePath: config.native.claudePath,
+                envForTask: (task) => {
+                    const profile = profiles.get(task.profileId);
+                    if (!profile) throw new Error('MANAGED_PROFILE_NOT_FOUND');
+                    return managedEnvForTask({
+                        profile,
+                        task,
+                        stateHome,
+                        nativeHome: config.native.home,
+                    });
+                },
+                registerManagedTask: (binding) => relay.registerManagedTask(binding),
+                scanMs: 2000,
+                onLog: (message) => log(`managed: ${message}`),
+            });
+            managedRegistry.start();
+            log(`managed: watching ${stateHome}`);
+        }
         writePairingFile(config.pairingFile, relay);
         log(`service ready on ${relay.url} (${config.mode}${native ? '+native' : ''} providers)`);
         if (config.pairingFile) log(`pairing file: ${config.pairingFile}`);
@@ -363,6 +414,7 @@ export async function runService(config) {
         });
         log('stop requested');
     } finally {
+        if (managedRegistry) managedRegistry.stop();
         let stopResult = null;
         if (manager) {
             for (let attempt = 0; attempt < 3; attempt += 1) {

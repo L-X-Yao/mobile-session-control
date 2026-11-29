@@ -342,6 +342,7 @@ export async function createRelay({
     const sessions = new Map();
     const tokens = new Map();
     const hookStore = new HookStore();
+    if (state?.hooks) hookStore.load(state.hooks);
     const rateBuckets = new Map();
     let pairingConsumed = Boolean(state?.pairingConsumed);
     const pushEndpoints = new Set(
@@ -453,6 +454,7 @@ export async function createRelay({
             managerIssuedAt,
             pushEndpoints: [...pushEndpoints],
             sessions: [...sessions.values()].map(serializeSession),
+            hooks: hookStore.serialize(),
         };
         const serialized = stateKey ? encryptState(data, stateKey) : data;
         fs.mkdirSync(path.dirname(stateFile), { recursive: true, mode: 0o700 });
