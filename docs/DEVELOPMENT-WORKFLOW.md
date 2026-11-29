@@ -117,6 +117,12 @@ packet. The reviewer confirms the fix and states whether any high/medium remain.
 | `npm run precommit` | Reject staged private/runtime files, require a clean working tree, then run `npm test` |
 | `npm run scenario` | Offline fake-host end-to-end slice with a JSON report |
 | `npm run bench` | Offline latency/RSS benchmark against the fake host |
+| `npm run p0:gate` | Offline test suite plus the normal managed fake-provider e2e |
+| `npm run p0:gate:full` | Normal, question, loopback-only and failure-path e2e |
+| `npm run managed:failure:e2e` | Relay loss and native daemon death fail-closed checks |
+| `npm run compat:claude` | Claude Code version and command capability gate; fails on drift |
+| `npm run egress:check` | Managed e2e in a network namespace with only loopback |
+| `npm run android:offline` | Android unit tests and debug build with JDK detection |
 | `cd apps/android && ./gradlew :app:assembleDebug :app:lintDebug` | Build and lint the Android MVP |
 | `npm run native:list` | Read-only inventory of native Claude Code sessions |
 | `npm run native` | Experimental native-session takeover mode |

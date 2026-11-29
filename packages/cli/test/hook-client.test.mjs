@@ -205,6 +205,34 @@ test('a network drop during polling fails closed', async (t) => {
     assert.equal(calls, 2);
 });
 
+test('hook poll timeout exits non-zero and never allows', async (t) => {
+    const { root } = makeRoot(t);
+    let clock = 0;
+    let err = '';
+    const code = await runHookMain({
+        taskRoot: root,
+        stdin: INPUT,
+        fetchImpl: async (url, options) => {
+            if (options.method === 'POST') {
+                return response(201, {
+                    requestId: 'dec_abcdef0123456789',
+                    actionFingerprint: 'sha256:abc',
+                });
+            }
+            clock += 100;
+            return response(202, { status: 'pending' });
+        },
+        randomBytes: () => Buffer.from('d'.repeat(16)),
+        now: () => clock,
+        timeoutMs: 250,
+        pollMs: 0,
+        stdout: { write: () => {} },
+        stderr: { write: (chunk) => { err += chunk; } },
+    });
+    assert.equal(code, 2);
+    assert.equal(err, 'MSC_HOOK_TIMEOUT\n');
+});
+
 test('runHookMain writes one hook JSON object and returns zero', async (t) => {
     const { root } = makeRoot(t);
     let out = '';
