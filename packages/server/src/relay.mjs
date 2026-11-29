@@ -957,7 +957,10 @@ export async function createRelay({
             const entry = tokenEntry(bearerToken(req));
             if (!sendAuthError(res, entry, ['pair', 'manager'])) return;
             const isManager = entry.role === 'manager';
-            const list = [...sessions.values()].map((session) => {
+            const list = [...sessions.values()]
+                .sort((a, b) => String(b.managedUpdatedAt || b.createdAt)
+                    .localeCompare(String(a.managedUpdatedAt || a.createdAt)))
+                .map((session) => {
                 const body = {
                     sessionId: session.id,
                     provider: session.provider,
@@ -1175,7 +1178,17 @@ export async function createRelay({
                 failControl('failed', 'control_revision_stale');
                 return;
             }
-            const binding = hookStore.setOwner(session.id, owner);
+            appendCommandStatus(session, body.commandId, 'accepted');
+            let binding;
+            try {
+                binding = hookStore.setOwner(session.id, owner);
+            } catch (error) {
+                appendCommandStatus(
+                    session, body.commandId, 'failed', error.code || 'control_failed',
+                );
+                sendHookFailure(res, error);
+                return;
+            }
             session.controlOwner = owner;
             session.controlRevision = binding.revision;
             const seq = session.nextCommandSeq;
@@ -1188,7 +1201,6 @@ export async function createRelay({
                 owner,
             });
             session.commandIds.push({ id: body.commandId, hash: commandHash, seq });
-            appendCommandStatus(session, body.commandId, 'accepted');
             appendControlEvent(session);
             appendCommandStatus(session, body.commandId, 'executed');
             persist();
@@ -1373,6 +1385,7 @@ export async function createRelay({
                         sendJson(res, 400, { error: 'invalid_command_decision' });
                         return;
                     }
+                    appendCommandStatus(session, body.commandId, 'accepted');
                     try {
                         const decided = hookStore.decidePhone({
                             requestId: body.requestId,
@@ -1383,6 +1396,9 @@ export async function createRelay({
                         });
                         appendRequestStatus(decided, 'decided', 'user', decided.decision);
                     } catch (error) {
+                        appendCommandStatus(
+                            session, body.commandId, 'failed', error.code || 'decision_failed',
+                        );
                         sendHookFailure(res, error);
                         return;
                     }
@@ -1398,6 +1414,7 @@ export async function createRelay({
                     sendJson(res, 409, { error: 'permission_not_pending' });
                     return;
                 }
+                appendCommandStatus(session, body.commandId, 'accepted');
                 try {
                     hookStore.handoff({ requestId: body.requestId });
                     const binding = hookStore.setOwner(session.id, 'computer');
@@ -1405,6 +1422,9 @@ export async function createRelay({
                     session.controlRevision = binding.revision;
                     appendControlEvent(session);
                 } catch (error) {
+                    appendCommandStatus(
+                        session, body.commandId, 'failed', error.code || 'handoff_failed',
+                    );
                     sendHookFailure(res, error);
                     return;
                 }
@@ -1425,6 +1445,7 @@ export async function createRelay({
                     return;
                 }
                 if (session.kind === 'managed') {
+                    appendCommandStatus(session, body.commandId, 'accepted');
                     try {
                         const answered = hookStore.answerQuestion({
                             requestId: body.requestId,
@@ -1432,6 +1453,9 @@ export async function createRelay({
                         });
                         appendRequestStatus(answered, 'decided', 'user', 'answer');
                     } catch (error) {
+                        appendCommandStatus(
+                            session, body.commandId, 'failed', error.code || 'decision_failed',
+                        );
                         sendHookFailure(res, error);
                         return;
                     }
@@ -1465,7 +1489,9 @@ export async function createRelay({
                 session.commandIds.push({ id: body.commandId, hash: commandHash, seq });
             }
             if (session.kind === 'managed') {
-                appendCommandStatus(session, body.commandId, 'accepted');
+                if (body.type === 'stop') {
+                    appendCommandStatus(session, body.commandId, 'accepted');
+                }
                 if (body.type === 'handoff') {
                     appendCommandStatus(session, body.commandId, 'executed');
                 }
@@ -1734,6 +1760,11 @@ export async function createRelay({
         const updatedAt = session.managedUpdatedAt
             || session.events.at(-1)?.at
             || session.createdAt;
+        const updatedMs = Date.parse(updatedAt);
+        const activeState = ['starting', 'running', 'waiting_approval', 'waiting_input']
+            .includes(session.managedState);
+        const stale = activeState && Number.isFinite(updatedMs)
+            && Date.now() - updatedMs > 120000;
         return {
             relaySessionId: session.id,
             taskId: session.taskId,
@@ -1758,7 +1789,7 @@ export async function createRelay({
                 canSend: !session.localPresent,
                 notificationsMuted: Boolean(session.localPresent),
             },
-            freshness: { lastActivityAt: updatedAt, stale: false },
+            freshness: { lastActivityAt: updatedAt, stale },
             guard: hookStore.burstState(session.id),
             updatedAt,
         };
