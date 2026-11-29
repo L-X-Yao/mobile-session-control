@@ -44,6 +44,24 @@ checks owner-only modes, parses the JSON files and decrypts an encrypted
 snapshot with the archived `state.key` (or `--state-key-file`). It never touches
 the live service.
 
+## Automated daily backup
+
+`deploy/msc-backup.service.example` and `deploy/msc-backup.timer.example` are
+user-unit templates for a daily `backup-state` run. Replace the placeholders
+and copy both to `~/.config/systemd/user/`, then:
+
+```sh
+systemctl --user daemon-reload
+systemctl --user start msc-backup.service   # manual first run
+npm run restore:drill -- --backup /private/backup/msc-state.tgz
+systemctl --user enable --now msc-backup.timer
+```
+
+The service writes one latest archive (`msc-state.tgz`) with mode 0600. Keep an
+off-machine copy or add rotation outside the state directory. The repository
+does not install, enable or run the timer; that remains a local operator
+action.
+
 ## Restore
 
 1. Stop the service: `systemctl --user stop msc-relay`.
