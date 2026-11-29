@@ -7,11 +7,12 @@ execution plan; it does not change the frozen P1 task-group contract.
 
 ### E2 voice input (Android)
 
-- The chat composer has a voice button that uses the platform speech intent
-  with `EXTRA_PREFER_OFFLINE`.
-- The button is enabled only on Android 12+ (`Build.VERSION.SDK_INT >= 31`)
-  when `SpeechRecognizer.isOnDeviceRecognitionAvailable` is true. Otherwise it
-  shows `无离线语音` and is disabled; no network recognizer is used.
+- The chat composer uses `SpeechRecognizer.createOnDeviceSpeechRecognizer()`
+  (API 31+) with a `RecognitionListener`; there is no implicit recognition
+  activity and no cloud recognizer path. The recognizer is destroyed when the
+  chat screen leaves composition.
+- The button is enabled only when the factory succeeds. Otherwise it shows
+  `无离线语音` and is disabled.
 - `RECORD_AUDIO` is requested at first use. Recognition text is appended to the
   current draft; the user still presses Send.
 - Offline build verified; a real device/recognizer remains `NO_DATA`.

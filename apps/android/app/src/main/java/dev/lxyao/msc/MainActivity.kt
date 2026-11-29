@@ -5,6 +5,7 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
+import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -421,10 +422,44 @@ private fun SessionCard(session: SessionInfo, state: UiState, model: MscViewMode
 @Composable
 private fun ChatScreen(state: UiState, model: MscViewModel) {
     val context = LocalContext.current
-    val offlineSpeech = remember {
-        Build.VERSION.SDK_INT >= 31
+    val recognizer = remember {
+        if (Build.VERSION.SDK_INT >= 31
             && runCatching { SpeechRecognizer.isOnDeviceRecognitionAvailable(context) }
                 .getOrDefault(false)
+        ) {
+            // Hard on-device factory: a device without the model returns null
+            // and the button stays disabled. There is no implicit activity
+            // launch and therefore no ActivityNotFoundException path.
+            runCatching { SpeechRecognizer.createOnDeviceSpeechRecognizer(context) }
+                .getOrNull()
+        } else {
+            null
+        }
+    }
+    val offlineSpeech = recognizer != null
+    val recognitionListener = remember(recognizer) {
+        object : RecognitionListener {
+            override fun onResults(results: Bundle?) {
+                val text = results
+                    ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                    ?.firstOrNull()
+                if (!text.isNullOrBlank()) model.appendInput(text)
+            }
+            override fun onError(error: Int) { /* no draft change */ }
+            override fun onReadyForSpeech(params: Bundle?) {}
+            override fun onBeginningOfSpeech() {}
+            override fun onRmsChanged(rmsdB: Float) {}
+            override fun onBufferReceived(buffer: ByteArray?) {}
+            override fun onEndOfSpeech() {}
+            override fun onPartialResults(partialResults: Bundle?) {}
+            override fun onEvent(eventType: Int, params: Bundle?) {}
+        }
+    }
+    LaunchedEffect(recognizer, recognitionListener) {
+        recognizer?.setRecognitionListener(recognitionListener)
+    }
+    DisposableEffect(recognizer) {
+        onDispose { recognizer?.destroy() }
     }
     val speechIntent = remember {
         Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
@@ -432,31 +467,23 @@ private fun ChatScreen(state: UiState, model: MscViewModel) {
                 RecognizerIntent.EXTRA_LANGUAGE_MODEL,
                 RecognizerIntent.LANGUAGE_MODEL_FREE_FORM,
             )
-            // Never fall back to a cloud recognizer: the button is disabled
-            // when the on-device model is unavailable.
-            putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
         }
-    }
-    val speechLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.StartActivityForResult(),
-    ) { result ->
-        val text = result.data
-            ?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)
-            ?.firstOrNull()
-        if (!text.isNullOrBlank()) model.appendInput(text)
     }
     val permissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission(),
     ) { granted ->
-        if (granted) speechLauncher.launch(speechIntent)
+        if (granted) recognizer?.startListening(speechIntent)
     }
-    val startVoice = {
-        if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO)
-            == PackageManager.PERMISSION_GRANTED
-        ) {
-            speechLauncher.launch(speechIntent)
-        } else {
-            permissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+    val startVoice: () -> Unit = {
+        val active = recognizer
+        if (active != null) {
+            if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO)
+                == PackageManager.PERMISSION_GRANTED
+            ) {
+                active.startListening(speechIntent)
+            } else {
+                permissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+            }
         }
     }
     val listState = rememberLazyListState()
