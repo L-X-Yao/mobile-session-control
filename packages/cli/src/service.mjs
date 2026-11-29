@@ -23,6 +23,7 @@ import {
 } from './native/profiles.mjs';
 import { resolveStateHome } from './managed/task-root.mjs';
 import { ManagedRegistry } from './managed/registry.mjs';
+import { ManagedInputBridge } from './managed/input-bridge.mjs';
 
 const FAKE_HOST = fileURLToPath(new URL('./testing/fake-session-host.mjs', import.meta.url));
 const WEB_DIR = fileURLToPath(new URL('../../../apps/web', import.meta.url));
@@ -354,6 +355,7 @@ export async function runService(config) {
     let relay = null;
     let manager = null;
     let managedRegistry = null;
+    let managedInput = null;
     try {
         relay = await createRelay({
             port: config.port,
@@ -382,6 +384,11 @@ export async function runService(config) {
         if (config.native?.profiles?.length && config.native.claudePath) {
             const stateHome = resolveStateHome();
             const profiles = new Map(config.native.profiles.map((profile) => [profile.id, profile]));
+            managedInput = new ManagedInputBridge({
+                relay,
+                claudePath: config.native.claudePath,
+                onLog: (message) => log(`managed input: ${message}`),
+            });
             managedRegistry = new ManagedRegistry({
                 stateHome,
                 relayUrl: relay.url,
@@ -400,6 +407,7 @@ export async function runService(config) {
                 registerManagedTask: (binding) => relay.registerManagedTask(binding),
                 updateState: (state) => relay.setManagedState(state.sessionId, state),
                 appendEvent: (sessionId, event) => relay.appendManagedEvent(sessionId, event),
+                pumpInput: (task, env) => managedInput.pump(task, env),
                 scanMs: 2000,
                 onLog: (message) => log(`managed: ${message}`),
             });
@@ -417,6 +425,7 @@ export async function runService(config) {
         log('stop requested');
     } finally {
         if (managedRegistry) managedRegistry.stop();
+        if (managedInput) managedInput.close();
         let stopResult = null;
         if (manager) {
             for (let attempt = 0; attempt < 3; attempt += 1) {

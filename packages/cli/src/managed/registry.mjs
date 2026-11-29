@@ -24,6 +24,7 @@ export class ManagedRegistry {
         listAgents = listBackgroundAgents,
         appendEvent = null,
         updateState = null,
+        pumpInput = null,
         scanMs = 2000,
         staleStartMs = 30000,
         onLog = () => {},
@@ -49,6 +50,7 @@ export class ManagedRegistry {
         this.listAgents = listAgents;
         this.appendEvent = appendEvent;
         this.updateState = updateState;
+        this.pumpInput = pumpInput;
         this.transcripts = new Map();
         this.scanMs = scanMs;
         this.staleStartMs = staleStartMs;
@@ -245,6 +247,13 @@ export class ManagedRegistry {
                         });
                     }
                     this.ingestTranscript(reconciled.task, reconciled.env);
+                    if (this.pumpInput) {
+                        try {
+                            await this.pumpInput(reconciled.task, reconciled.env);
+                        } catch (error) {
+                            this.onLog(`managed input ${reconciled.task.taskId}: ${error.code || error.message}`);
+                        }
+                    }
                     results.push({
                         task: reconciled.task,
                         paths: reconciled.paths,

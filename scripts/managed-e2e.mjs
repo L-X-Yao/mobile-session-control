@@ -11,6 +11,7 @@ import { createRelay } from '../packages/server/src/relay.mjs';
 import { createTaskRoot, setRelayBinding } from '../packages/cli/src/managed/task-root.mjs';
 import { startManagedTask, stopManagedTask } from '../packages/cli/src/managed/native-bg.mjs';
 import { ManagedRegistry } from '../packages/cli/src/managed/registry.mjs';
+import { ManagedInputBridge } from '../packages/cli/src/managed/input-bridge.mjs';
 
 const ROOT = path.resolve('.local/e2e-managed');
 const CLAUDE = process.env.MSC_E2E_CLAUDE || findClaude();
@@ -84,6 +85,7 @@ async function main() {
     let shortId = null;
     let env = {};
     let registry = null;
+    let input = null;
     try {
         const session = await json(`${relay.url}/v1/sessions`, {
             method: 'POST',
@@ -144,6 +146,11 @@ async function main() {
         shortId = started.shortId;
         console.log(`started ${shortId}`);
 
+        input = new ManagedInputBridge({
+            relay,
+            claudePath: CLAUDE,
+            onLog: (message) => console.log(`input: ${message}`),
+        });
         registry = new ManagedRegistry({
             stateHome,
             relayUrl: relay.url,
@@ -152,6 +159,7 @@ async function main() {
             envForTask: () => env,
             registerManagedTask: (binding) => relay.registerManagedTask(binding),
             appendEvent: (sessionId, event) => relay.appendManagedEvent(sessionId, event),
+            pumpInput: (task, taskEnv) => input.pump(task, taskEnv),
             scanMs: 200,
         });
         registry.start();
@@ -186,7 +194,23 @@ async function main() {
             return (events.body?.events || []).find((event) => event.type === 'turn-end'
                 && event.status === 'completed');
         });
+        const message = await json(`${relay.url}/v1/sessions/${sessionId}/messages`, {
+            method: 'POST',
+            headers: {
+                authorization: `Bearer ${clientToken}`,
+                'content-type': 'application/json',
+            },
+            body: JSON.stringify({ content: 'E2E-MSG' }),
+        });
+        if (message.status !== 201) throw new Error(`message ${message.status}`);
+        await waitFor('second turn end', async () => {
+            const events = await json(`${relay.url}/v1/sessions/${sessionId}/events?after=0`, {
+                headers: { authorization: `Bearer ${clientToken}` },
+            });
+            return (events.body?.events || []).filter((event) => event.type === 'turn-end').length >= 2;
+        });
         if (registry) registry.stop();
+        if (input) input.close();
         stopManagedTask({ claudePath: CLAUDE, env, cwd: work, shortId });
         shortId = null;
         console.log('managed-e2e PASS');
@@ -199,6 +223,7 @@ async function main() {
         }, null, 2));
     } finally {
         if (registry) registry.stop();
+        if (input) input.close();
         if (shortId) {
             try { stopManagedTask({ claudePath: CLAUDE, env, cwd: work, shortId }); } catch {}
         }

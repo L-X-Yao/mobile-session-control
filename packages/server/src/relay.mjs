@@ -1596,6 +1596,35 @@ export async function createRelay({
         return { seq: event.seq };
     }
 
+    function readManagedInput(sessionId) {
+        const session = sessions.get(sessionId);
+        if (!session || session.kind !== 'managed' || session.closedAt) return null;
+        return {
+            messages: session.messages.filter((message) => message.seq > session.workerMessageSeq),
+            commands: session.commands.filter((command) => command.seq > session.workerCommandSeq),
+            messageSeq: session.nextMessageSeq - 1,
+            commandSeq: session.nextCommandSeq - 1,
+        };
+    }
+
+    function ackManagedInput(sessionId, { messageSeq, commandSeq }) {
+        const session = sessions.get(sessionId);
+        if (!session) return false;
+        const maxMessage = session.nextMessageSeq - 1;
+        const maxCommand = session.nextCommandSeq - 1;
+        if (!Number.isSafeInteger(messageSeq) || messageSeq < 0 || messageSeq > maxMessage
+            || !Number.isSafeInteger(commandSeq) || commandSeq < 0 || commandSeq > maxCommand) {
+            return false;
+        }
+        if (messageSeq < session.workerMessageSeq || commandSeq < session.workerCommandSeq) {
+            return false;
+        }
+        session.workerMessageSeq = messageSeq;
+        session.workerCommandSeq = commandSeq;
+        persist();
+        return true;
+    }
+
     function clearManagedApproval(requestId) {
         const session = [...sessions.values()].find(
             (candidate) => candidate.pendingPermission === requestId,
@@ -1633,6 +1662,8 @@ export async function createRelay({
         registerManagedTask,
         setManagedState,
         appendManagedEvent,
+        readManagedInput,
+        ackManagedInput,
         stateFile,
         get pairingConsumed() { return pairingConsumed; },
         get persistError() { return lastPersistError; },
