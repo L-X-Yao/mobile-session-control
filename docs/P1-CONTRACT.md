@@ -47,6 +47,8 @@ user deadline 15 minutes. Timeout never executes.
 | Ambiguous/unparseable | no | allow once / deny | allow |
 
 - No "always allow" class in P1.
+- The parent's own tool requests are never delegated to itself; only
+  child-originated requests enter the matrix.
 - Parent deny is audited; default no user notification.
 - Parent may never lower a risk computed by the relay.
 - Safe Bash reuses the P0 deny-by-default allowlist; no shell metacharacters,
@@ -64,6 +66,25 @@ user deadline 15 minutes. Timeout never executes.
 - Relay endpoint `POST /v1/groups/:groupId/requests/:requestId/decision`
   authenticates the parent token, checks parent/group/child binding, and
   enforces the delegation matrix.
+- A parent's own hook requests never enter the group delegation path. They use
+  the P0 flow only and are never parent-decidable. Before accepting a parent
+  decision, the relay verifies the target request is child-originated and
+  belongs to this group; otherwise `request_not_child`.
+- The parent decision body must carry the P0 decision binding:
+
+```json
+{
+  "commandId": "cmd_<uuid>",
+  "decision": "allow|deny|escalate",
+  "nonce": "<from the child request>",
+  "actionFingerprint": "sha256:...",
+  "reason": "optional",
+  "expectedRevision": 1
+}
+```
+
+  The relay checks nonce and fingerprint before recording `decided`; a wrong or
+  expired binding is `decision_nonce_invalid`/`action_fingerprint_mismatch`.
 - Wake: registry writes a minimal notice to the parent attach PTY when the
   parent is idle: `[MSC] req_<id> pending`. It contains no child text.
 - Parent fetches details through the CLI; child content is untrusted input.
@@ -93,10 +114,15 @@ user deadline 15 minutes. Timeout never executes.
   "parentReason": null,
   "deadline": "...",
   "remainingMs": 900000,
-  "allowedActions": ["allow_once", "deny", "stop_child", "instruct", "computer"],
+  "allowedActions": ["allow_once", "deny", "stop_child", "instruct", "handoff"],
   "audit": []
 }
 ```
+
+Action names align with P0: `allow_once`/`deny` are decisions; `stop_child`
+stops the child; `instruct` sends a short user instruction to the child input
+without deciding; `handoff` moves the card to the computer and leaves it
+pending for `msc decide`. No `computer` action name is used.
 
 - Parent 90s starts at child request creation.
 - User 15min starts at escalation.
@@ -127,6 +153,17 @@ Events:
   or policy override is `trust_boundary` and never parent-decidable.
 - Wake messages carry only IDs and child name.
 - Relay computes risk; parent/child cannot lower it.
+- Three consecutive parent denies within 10 minutes create one user summary
+  card. It is visibility only and does not move decision authority.
+- Residual prompt injection: child content shown by `msc group show` can try to
+  influence the parent model. The delegation matrix, real-path containment,
+  single-use decision and audit bound the impact; the parent must treat child
+  text as data. The acceptance suite includes a "parent decision target must be
+  child-originated" case.
+- P1 keeps the P0 presence-only message gate for the parent and adds no phone
+  input path to children; parent instructions use the group channel. The P0 L2
+  residual (owner=computer with local absent) remains low and is not expanded
+  into a child-input path.
 
 ## 8. Local group record and APIs
 
@@ -197,6 +234,7 @@ delegable request to the parent first, otherwise to the user.
 | `group_closed` | Group is closed; no new decisions |
 | `invalid_group_token` | Malformed or revoked group token |
 | `request_not_grouped` | Request has no group binding |
+| `request_not_child` | Parent decision target is not a child request in this group |
 
 ## 10. State machine
 
@@ -240,6 +278,14 @@ decision in the audit.
 14. Parent wake message carries only IDs/name, not child text.
 15. All decisions remain single-use; replay, wrong nonce/fingerprint, stale
     revision and timeout fail closed.
+16. A parent decision without the child request's nonce/fingerprint is rejected
+    and does not mark the request decided.
+17. A parent cannot decide its own request, another group's request, or a
+    non-child request (`request_not_child`).
+18. Three consecutive parent denies within 10 minutes produce one user summary
+    card without changing the decision owner.
+19. `instruct` sends a child input message and never decides; `handoff` keeps
+    the card pending for the computer.
 
 ## 12. Tests
 
