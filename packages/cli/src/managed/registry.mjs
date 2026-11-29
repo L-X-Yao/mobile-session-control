@@ -3,7 +3,9 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { listTaskRoots, setRelayBinding, writeTask } from './task-root.mjs';
+import {
+    listTaskRoots, readGroupForTask, rotateGroupToken, setRelayBinding, writeTask,
+} from './task-root.mjs';
 import { listBackgroundAgents, selectAgent, stopManagedTask } from './native-bg.mjs';
 
 function fail(code) {
@@ -27,6 +29,10 @@ export class ManagedRegistry {
         updatePresence = null,
         pumpInput = null,
         isClosed = null,
+        registerGroup = null,
+        notifyParent = null,
+        takeGroupUserTimeouts = null,
+        stopInput = null,
         scanMs = 2000,
         staleStartMs = 30000,
         onLog = () => {},
@@ -55,6 +61,14 @@ export class ManagedRegistry {
         this.updatePresence = updatePresence;
         this.pumpInput = pumpInput;
         this.isClosed = isClosed;
+        this.registerGroup = registerGroup;
+        this.notifyParentCb = notifyParent;
+        this.takeGroupUserTimeouts = takeGroupUserTimeouts;
+        this.stopInput = stopInput;
+        this.groupsByParentSession = new Map();
+        this.groupSyncHashes = new Map();
+        this.wokenParents = new Set();
+        this.pendingUserTimeouts = new Map();
         this.transcripts = new Map();
         this.scanMs = scanMs;
         this.staleStartMs = staleStartMs;
@@ -113,10 +127,36 @@ export class ManagedRegistry {
         const agent = selectAgent(agents, {
             shortId: task.native?.shortId || undefined,
             name: task.name,
-        });
+        }) || (task.native?.shortId && task.group?.role === 'parent'
+            ? selectAgent(agents, { name: task.name })
+            : null);
         const next = { ...task, native: { ...(task.native || {}) } };
         let changed = false;
         if (agent) {
+            let rotationFailed = false;
+            if (task.native?.shortId && task.native.shortId !== agent.id
+                && task.group?.role === 'parent') {
+                // The parent native session restarted under the same task
+                // root: rotate the group token before the registry syncs the
+                // group again. The old token then returns 401.
+                try {
+                    rotateGroupToken(this.stateHome, task.group.groupId, { now: this.now() });
+                    this.onLog(`managed group ${task.group.groupId} token rotated after parent restart`);
+                } catch (error) {
+                    rotationFailed = true;
+                    this.onLog(`managed group rotate failed: ${error.code || error.message}`);
+                }
+            }
+            if (rotationFailed) {
+                // Do not switch the parent to the new native identity while
+                // the old token is still valid. Mark the task failed so the
+                // relay reports parent_unavailable until rotation succeeds.
+                next.state = 'failed';
+                next.reasonCode = 'group_rotation_failed';
+                next.reasonMessage = 'Group token rotation failed';
+                writeTask(paths.taskFile, next, this.now());
+                return { task: next, paths, hookToken, env, changed: true };
+            }
             const nextNative = {
                 shortId: agent.id,
                 sessionId: agent.sessionId || next.native.sessionId || null,
@@ -237,6 +277,136 @@ export class ManagedRegistry {
         }
     }
 
+    syncGroups(results) {
+        if (typeof this.registerGroup !== 'function') return;
+        const byTask = new Map(results.map((entry) => [entry.task.taskId, entry]));
+        this.groupsByParentSession.clear();
+        for (const root of listTaskRoots(this.stateHome)) {
+            let group;
+            try {
+                group = readGroupForTask(this.stateHome, root.task.taskId);
+            } catch (error) {
+                this.onLog(`managed group ${root.task.taskId} skipped: ${error.code || error.message}`);
+                continue;
+            }
+            if (!group || group.parentTaskId !== root.task.taskId) continue;
+            const parent = byTask.get(group.parentTaskId);
+            if (!parent?.task.relay?.sessionId) continue;
+            const children = [];
+            let incomplete = false;
+            for (const taskId of group.children) {
+                const child = byTask.get(taskId);
+                if (!child?.task.relay?.sessionId) {
+                    incomplete = true;
+                    break;
+                }
+                children.push({ taskId, sessionId: child.task.relay.sessionId });
+            }
+            if (incomplete) {
+                this.onLog(`managed group ${group.groupId} waiting for child relay bindings`);
+                continue;
+            }
+            const payload = {
+                groupId: group.groupId,
+                tokenHash: crypto.createHash('sha256')
+                    .update(group.groupToken, 'utf8').digest('hex'),
+                parentTaskId: group.parentTaskId,
+                parentSessionId: parent.task.relay.sessionId,
+                projectRoot: group.projectRoot,
+                children,
+                state: group.state,
+                revision: group.revision,
+                timing: group.timing,
+            };
+            const hash = crypto.createHash('sha256')
+                .update(JSON.stringify(payload), 'utf8').digest('hex');
+            if (this.groupSyncHashes.get(group.groupId) !== hash) {
+                try {
+                    this.registerGroup(payload);
+                    this.groupSyncHashes.set(group.groupId, hash);
+                } catch (error) {
+                    this.groupSyncHashes.delete(group.groupId);
+                    this.onLog(`managed group ${group.groupId} not registered: ${error.code || error.message}`);
+                }
+            }
+            this.groupsByParentSession.set(parent.task.relay.sessionId, {
+                item: parent,
+                group,
+            });
+        }
+    }
+
+    collectUserTimeouts() {
+        if (typeof this.takeGroupUserTimeouts !== 'function') return;
+        for (const entry of this.takeGroupUserTimeouts()) {
+            if (entry?.requestId) this.pendingUserTimeouts.set(entry.requestId, entry);
+        }
+    }
+
+    flushUserTimeouts(results) {
+        for (const [requestId, timeout] of this.pendingUserTimeouts) {
+            const item = results.find((entry) => entry.task.taskId === timeout.taskId);
+            if (!item) continue;
+            const task = item.task;
+            if (task.state === 'stopped') {
+                this.pendingUserTimeouts.delete(requestId);
+                continue;
+            }
+            if (!task.native?.shortId) {
+                // There is no live native turn to stop; record the timeout and
+                // let the normal reconcile path own the stopped state.
+                this.pendingUserTimeouts.delete(requestId);
+                continue;
+            }
+            try {
+                stopManagedTask({
+                    claudePath: this.claudePath,
+                    env: item.env,
+                    cwd: task.cwd,
+                    shortId: task.native.shortId,
+                });
+            } catch (error) {
+                this.onLog(`managed user timeout stop failed: ${error.code || error.message}`);
+                continue;
+            }
+            try {
+                this.stopInput?.(task.taskId);
+            } catch {
+                // PTY cleanup is best effort after the native stop.
+            }
+            task.state = 'stopped';
+            task.reasonCode = 'user_timeout';
+            task.reasonMessage = 'User decision window expired';
+            writeTask(item.paths.taskFile, task, this.now());
+            if (this.updateState && task.relay?.sessionId) {
+                this.updateState({
+                    sessionId: task.relay.sessionId,
+                    state: 'stopped',
+                    reasonCode: 'user_timeout',
+                    reasonMessage: task.reasonMessage,
+                });
+            }
+            this.pendingUserTimeouts.delete(requestId);
+            this.onLog(`managed child ${task.taskId} stopped after user timeout`);
+        }
+    }
+
+    async wakeParent(info) {
+        if (typeof this.notifyParentCb !== 'function' || !info?.requestId
+            || this.wokenParents.has(info.requestId)) return;
+        const entry = this.groupsByParentSession.get(info.parentSessionId);
+        if (!entry) return;
+        this.wokenParents.add(info.requestId);
+        if (this.wokenParents.size > 1000) {
+            this.wokenParents.delete(this.wokenParents.values().next().value);
+        }
+        try {
+            await this.notifyParentCb(entry.item.task, entry.item.paths, info);
+        } catch (error) {
+            this.onLog(`managed parent wake failed: ${error.code || error.message}`);
+        }
+    }
+
     async scan() {
         if (this.scanning) return [];
         this.scanning = true;
@@ -318,6 +488,9 @@ export class ManagedRegistry {
                     this.onLog(`managed task ${root.task.taskId} skipped: ${error.code || error.message}`);
                 }
             }
+            this.syncGroups(results);
+            this.collectUserTimeouts();
+            this.flushUserTimeouts(results);
         } finally {
             this.scanning = false;
         }

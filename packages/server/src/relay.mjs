@@ -21,7 +21,10 @@ import {
     STATE_VERSION, encryptState, hydrateSession, loadStateFile, loadStateKeyFile,
     serializeSession,
 } from './relay/state.mjs';
-import { HookStore } from './relay/hooks.mjs';
+import { HookStore, realPath } from './relay/hooks.mjs';
+import {
+    GroupStore, normalizeGroupTiming, groupPayloadHash, TASK_ID_RE, GROUP_TOKEN_RE,
+} from './relay/groups.mjs';
 
 
 function privatePushHost(host) {
@@ -334,6 +337,13 @@ export async function createRelay({
     onPairingChanged = null,
     tokenTtlMs = 0,
     hookTtlMs = 15 * 60 * 1000,
+    groupParentWindowMs = 90_000,
+    groupUserWindowMs = 900_000,
+    groupTotalTtlMs = 990_000,
+    groupBurstLimit = 20,
+    groupBurstWindowMs = 10 * 60 * 1000,
+    groupQuietMs = 10 * 60 * 1000,
+    onGroupParentPending = null,
     rateLimit = 0,
     rateLimitWindowMs = 1000,
 } = {}) {
@@ -352,6 +362,22 @@ export async function createRelay({
     }
     if (!Number.isInteger(tokenTtlMs) || tokenTtlMs < 0) throw new Error('INVALID_TOKEN_TTL');
     if (!Number.isInteger(hookTtlMs) || hookTtlMs <= 0) throw new Error('INVALID_HOOK_TTL');
+    for (const [value, name] of [
+        [groupParentWindowMs, 'INVALID_GROUP_PARENT_WINDOW'],
+        [groupUserWindowMs, 'INVALID_GROUP_USER_WINDOW'],
+        [groupTotalTtlMs, 'INVALID_GROUP_TTL'],
+        [groupBurstLimit, 'INVALID_GROUP_BURST_LIMIT'],
+        [groupBurstWindowMs, 'INVALID_GROUP_BURST_WINDOW'],
+        [groupQuietMs, 'INVALID_GROUP_QUIET_WINDOW'],
+    ]) {
+        if (!Number.isSafeInteger(value) || value <= 0) throw new Error(name);
+    }
+    if (groupParentWindowMs + groupUserWindowMs !== groupTotalTtlMs) {
+        throw new Error('INVALID_GROUP_TIMING');
+    }
+    if (onGroupParentPending !== null && typeof onGroupParentPending !== 'function') {
+        throw new Error('INVALID_GROUP_PARENT_CALLBACK');
+    }
     if (!Number.isInteger(rateLimit) || rateLimit < 0) throw new Error('INVALID_RATE_LIMIT');
     if (!Number.isInteger(rateLimitWindowMs) || rateLimitWindowMs < 1) {
         throw new Error('INVALID_RATE_LIMIT_WINDOW');
@@ -397,6 +423,63 @@ export async function createRelay({
     const tokens = new Map();
     const hookStore = new HookStore({ ttlMs: hookTtlMs });
     if (state?.hooks) hookStore.load(state.hooks);
+    const groupStore = new GroupStore({
+        timing: {
+            hookTimeoutMs: groupTotalTtlMs + 210_000,
+            parentWindowMs: groupParentWindowMs,
+            userWindowMs: groupUserWindowMs,
+            totalTtlMs: groupTotalTtlMs,
+        },
+        burstLimit: groupBurstLimit,
+        burstWindowMs: groupBurstWindowMs,
+        quietMs: groupQuietMs,
+    });
+    if (state?.groups) groupStore.load(state.groups);
+    let groupTimer = null;
+    const groupUserTimeouts = [];
+    for (const entry of Array.isArray(state?.groupUserTimeouts)
+        ? state.groupUserTimeouts : []) {
+        if (entry && typeof entry.sessionId === 'string'
+            && typeof entry.taskId === 'string' && typeof entry.requestId === 'string') {
+            groupUserTimeouts.push({
+                sessionId: entry.sessionId,
+                taskId: entry.taskId,
+                requestId: entry.requestId,
+            });
+        }
+    }
+    const pendingGroupExecutions = new Map();
+    hookStore.setGroupHooks({
+        groupForSession: (sessionId) => {
+            const group = groupStore.findByChildSession(sessionId);
+            if (!group) return null;
+            const child = sessions.get(sessionId);
+            const parent = sessions.get(group.parentSessionId);
+            const parentReal = parent && typeof parent.managedCwd === 'string'
+                ? groupReal(parent.managedCwd) : null;
+            const rootReal = groupReal(group.projectRoot);
+            const parentRootOk = Boolean(parentReal && rootReal && parentReal === rootReal);
+            const invalid = !child || child.kind !== 'managed' || child.closedAt
+                || typeof child.managedCwd !== 'string'
+                || !groupPathInside(group.projectRoot, child.managedCwd)
+                || !parent || parent.kind !== 'managed'
+                || !parentRootOk;
+            const parentAvailable = Boolean(parent && !parent.closedAt
+                && parent.managedState !== 'stopped' && parent.managedState !== 'failed');
+            return {
+                groupId: group.groupId,
+                state: group.state,
+                invalid,
+                timing: group.timing,
+                parentTaskId: group.parentTaskId,
+                parentSessionId: group.parentSessionId,
+                parentAvailable,
+            };
+        },
+        noteGroupRequest: (groupId) => groupStore.noteRequest(groupId),
+        clearGroupBurst: (groupId) => groupStore.clearBurst(groupId),
+        onTransition: handleGroupTransition,
+    });
     const rateBuckets = new Map();
     let pairingConsumed = Boolean(state?.pairingConsumed);
     const pushEndpoints = new Set(
@@ -509,6 +592,8 @@ export async function createRelay({
             pushEndpoints: [...pushEndpoints],
             sessions: [...sessions.values()].map(serializeSession),
             hooks: hookStore.serialize(),
+            groups: groupStore.serialize(),
+            groupUserTimeouts: groupUserTimeouts.map((entry) => ({ ...entry })),
         };
         const serialized = stateKey ? encryptState(data, stateKey) : data;
         fs.mkdirSync(path.dirname(stateFile), { recursive: true, mode: 0o700 });
@@ -881,12 +966,20 @@ export async function createRelay({
                         sendJson(res, 409, { error: 'session_closed' });
                         return;
                     }
+                    // A paused group blocks new approvals before the
+                    // single-pending check; existing cards stay pending.
+                    if (groupStore.findByChildSession(session.id)?.state === 'paused') {
+                        sendJson(res, 409, { error: 'group_paused' });
+                        return;
+                    }
                     if (session.pendingPermission !== null) {
                         sendJson(res, 409, { error: 'permission_already_pending' });
                         return;
                     }
                     const request = hookStore.createRequest({ token: hookToken, ...body });
-                    appendManagedApproval(request);
+                    appendManagedApproval(request, {
+                        silent: request.status === 'pending_parent',
+                    });
                     sendJson(res, 201, request);
                 } catch (error) {
                     sendHookFailure(res, error);
@@ -911,6 +1004,27 @@ export async function createRelay({
                         request.actor || 'system',
                         result.decision || null,
                     );
+                    if (result.status === 'consumed' && request.groupId
+                        && request.decidedCommandId) {
+                        groupStore.setCommandStatus(
+                            request.groupId, request.decidedCommandId, 'consumed',
+                        );
+                        const queued = pendingGroupExecutions.get(request.sessionId) || [];
+                        queued.push({
+                            groupId: request.groupId,
+                            commandId: request.decidedCommandId,
+                        });
+                        pendingGroupExecutions.set(request.sessionId, queued.slice(-50));
+                    }
+                    if (result.status === 'revoked' && result.transitioned === true
+                        && request.groupId && request.decidedCommandId) {
+                        groupStore.setCommandStatus(
+                            request.groupId,
+                            request.decidedCommandId,
+                            'failed',
+                            'group_child_mismatch',
+                        );
+                    }
                     const session = sessions.get(request.sessionId);
                     if (session?.kind === 'managed') {
                         const command = session.commands.find(
@@ -946,6 +1060,289 @@ export async function createRelay({
                 } catch (error) {
                     sendHookFailure(res, error);
                 }
+                return;
+            }
+            sendJson(res, 404, { error: 'not_found' });
+            return;
+        }
+
+        if (parts[0] === 'v1' && parts[1] === 'groups') {
+            if (parts.length === 2 && req.method === 'POST') {
+                const entry = tokenEntry(bearerToken(req));
+                if (!sendAuthError(res, entry, ['manager'])) return;
+                const body = await readBodyOrRespond(req, res);
+                if (!body) return;
+                let group;
+                try {
+                    group = registerGroup(body);
+                } catch (error) {
+                    sendGroupFailure(res, error);
+                    return;
+                }
+                sendJson(res, 201, groupSummary(group));
+                return;
+            }
+            if (parts.length < 3) {
+                sendJson(res, 404, { error: 'not_found' });
+                return;
+            }
+            let group;
+            try {
+                group = authenticateGroup(bearerToken(req));
+            } catch (error) {
+                sendGroupFailure(res, error);
+                return;
+            }
+            if (group.groupId !== parts[2]) {
+                sendGroupFailure(res, groupError('group_auth_failed', 401));
+                return;
+            }
+            if (parts.length === 3 && req.method === 'GET') {
+                if (group.state === 'closed') {
+                    sendGroupFailure(res, groupError('group_closed', 409));
+                    return;
+                }
+                if (groupParentUnavailable(group)) {
+                    sendGroupFailure(res, groupError('parent_unavailable', 409));
+                    return;
+                }
+                sendJson(res, 200, groupSummary(group));
+                return;
+            }
+            if (parts.length === 4 && parts[3] === 'inbox' && req.method === 'GET') {
+                if (group.state === 'closed') {
+                    sendGroupFailure(res, groupError('group_closed', 409));
+                    return;
+                }
+                if (groupParentUnavailable(group)) {
+                    sendGroupFailure(res, groupError('parent_unavailable', 409));
+                    return;
+                }
+                const requests = hookStore
+                    .listGroupRequests(group.groupId, ['pending_parent'])
+                    .map((request) => {
+                        const child = sessions.get(request.sessionId);
+                        return {
+                            requestId: request.requestId,
+                            childTaskId: request.taskId,
+                            childSessionId: request.sessionId,
+                            childName: child?.managedName || request.taskId,
+                            profileId: child?.managedProfileId || null,
+                            model: child?.managedModel || null,
+                            tool: request.tool,
+                            command: request.action?.command || null,
+                            action: request.action,
+                            risk: request.risk,
+                            kind: request.kind,
+                            nonce: request.nonce,
+                            actionFingerprint: request.actionFingerprint,
+                            createdAt: request.createdAt,
+                            deadline: request.parentDeadline,
+                            allowedActions: request.parentAllowedActions || [],
+                        };
+                    });
+                sendJson(res, 200, {
+                    groupId: group.groupId,
+                    revision: group.revision,
+                    state: group.state,
+                    timing: group.timing,
+                    burst: groupStore.burstState(group.groupId),
+                    requests,
+                });
+                return;
+            }
+            if (parts.length === 6 && parts[3] === 'requests'
+                && parts[5] === 'decision' && req.method === 'POST') {
+                const body = await readBodyOrRespond(req, res);
+                if (!body) return;
+                if (!isText(body.commandId, 128)
+                    || !['allow', 'deny', 'escalate', 'answer'].includes(body.decision)
+                    || !isText(body.nonce, 128)
+                    || !isText(body.actionFingerprint, 200)
+                    || !Number.isSafeInteger(body.expectedRevision)
+                    || (body.reason !== undefined && !isText(body.reason, 500))
+                    || (body.answers !== undefined
+                        && (typeof body.answers !== 'object' || Array.isArray(body.answers)))) {
+                    sendJson(res, 400, { error: 'invalid_group_decision' });
+                    return;
+                }
+                const commandHash = groupPayloadHash(body);
+                const existing = groupStore.command(group.groupId, body.commandId);
+                if (existing) {
+                    if (existing.hash === commandHash) {
+                        const result = existing.result && typeof existing.result === 'object'
+                            && !Array.isArray(existing.result)
+                            ? existing.result : { error: existing.result || 'failed' };
+                        sendJson(
+                            res,
+                            existing.status === 'failed' ? 409 : 200,
+                            { ...result, duplicate: true },
+                        );
+                    } else {
+                        sendGroupFailure(res, groupError('command_id_conflict', 409));
+                    }
+                    return;
+                }
+                if (group.state === 'closed') {
+                    sendGroupFailure(res, groupError('group_closed', 409));
+                    return;
+                }
+                if (group.state === 'paused') {
+                    sendGroupFailure(res, groupError('group_paused', 409));
+                    return;
+                }
+                if (groupParentUnavailable(group)) {
+                    sendGroupFailure(res, groupError('parent_unavailable', 409));
+                    return;
+                }
+                if (body.expectedRevision !== group.revision) {
+                    groupStore.beginCommand(group.groupId, body.commandId, commandHash);
+                    groupStore.setCommandStatus(
+                        group.groupId, body.commandId, 'failed', 'group_revision_stale',
+                    );
+                    sendGroupFailure(res, groupError('group_revision_stale', 409));
+                    return;
+                }
+                const requestId = parts[4];
+                let request;
+                try {
+                    request = hookStore.getRequest(requestId);
+                } catch {
+                    sendGroupFailure(res, groupError('request_not_child', 404));
+                    return;
+                }
+                if (request.groupId !== group.groupId || request.parentSessionId
+                    !== group.parentSessionId) {
+                    sendGroupFailure(res, groupError('request_not_child', 404));
+                    return;
+                }
+                hookStore.sweep();
+                if (request.status !== 'pending_parent') {
+                    sendGroupFailure(res, groupError(
+                        request.status === 'user_pending'
+                            && request.trigger === 'parent_timeout'
+                            ? 'parent_timeout' : 'request_not_pending', 409,
+                    ));
+                    return;
+                }
+                if (body.decision === 'answer'
+                    && (!body.answers || !answersMatchQuestions(body.answers, request.questions))) {
+                    sendGroupFailure(res, groupError('invalid_answers', 400));
+                    return;
+                }
+                groupStore.beginCommand(group.groupId, body.commandId, commandHash);
+                let decided;
+                try {
+                    decided = hookStore.decideParent({
+                        requestId,
+                        groupId: group.groupId,
+                        parentSessionId: group.parentSessionId,
+                        nonce: body.nonce,
+                        actionFingerprint: body.actionFingerprint,
+                        decision: body.decision === 'allow' ? 'allow_once' : body.decision,
+                        answers: body.answers ?? null,
+                        reason: body.reason ?? null,
+                        commandId: body.commandId,
+                    });
+                } catch (error) {
+                    groupStore.setCommandStatus(
+                        group.groupId, body.commandId, 'failed', error.code || 'failed',
+                    );
+                    sendGroupFailure(res, error);
+                    return;
+                }
+                const commandStatus = decided.status === 'user_pending'
+                    ? 'executed' : 'accepted';
+                groupStore.setCommandStatus(group.groupId, body.commandId, commandStatus, {
+                    requestId,
+                    status: decided.status,
+                    decision: decided.decision,
+                    revision: group.revision,
+                });
+                persist();
+                sendJson(res, 202, {
+                    requestId,
+                    status: decided.status,
+                    decision: decided.decision,
+                    revision: group.revision,
+                    commandId: body.commandId,
+                    commandStatus,
+                });
+                return;
+            }
+            if (parts.length === 6 && parts[3] === 'children'
+                && parts[5] === 'stop' && req.method === 'POST') {
+                const body = await readBodyOrRespond(req, res);
+                if (!body) return;
+                if (group.state === 'closed') {
+                    sendGroupFailure(res, groupError('group_closed', 409));
+                    return;
+                }
+                if (groupParentUnavailable(group)) {
+                    sendGroupFailure(res, groupError('parent_unavailable', 409));
+                    return;
+                }
+                const child = group.children.find((entryChild) => entryChild.taskId === parts[4]);
+                if (!child) {
+                    sendGroupFailure(res, groupError('group_child_mismatch', 404));
+                    return;
+                }
+                if (body.commandId !== undefined && !isText(body.commandId, 128)) {
+                    sendJson(res, 400, { error: 'invalid_command_id' });
+                    return;
+                }
+                const commandHash = body.commandId ? groupPayloadHash(body) : null;
+                if (body.commandId) {
+                    const existing = groupStore.command(group.groupId, body.commandId);
+                    if (existing) {
+                        if (existing.hash === commandHash) {
+                            const result = existing.result && typeof existing.result === 'object'
+                                && !Array.isArray(existing.result)
+                                ? existing.result : { error: existing.result || 'failed' };
+                            sendJson(res, existing.status === 'failed' ? 409 : 200,
+                                { ...result, duplicate: true });
+                        } else {
+                            sendGroupFailure(res, groupError('command_id_conflict', 409));
+                        }
+                        return;
+                    }
+                }
+                const childSession = sessions.get(child.sessionId);
+                if (!childSession || childSession.closedAt) {
+                    sendGroupFailure(res, groupError('session_closed', 409));
+                    return;
+                }
+                const seq = childSession.nextCommandSeq;
+                childSession.nextCommandSeq += 1;
+                const internalCommandId = `cmd_${crypto.randomBytes(16).toString('hex')}`;
+                childSession.commands.push({
+                    seq,
+                    at: new Date().toISOString(),
+                    type: 'stop',
+                    source: 'parent',
+                    groupId: group.groupId,
+                    groupCommandId: body.commandId ?? null,
+                    commandId: internalCommandId,
+                });
+                groupStore.audit(group.groupId, {
+                    type: 'child-stopped',
+                    actor: 'parent',
+                    taskId: child.taskId,
+                    result: 'accepted',
+                });
+                if (body.commandId) {
+                    groupStore.beginCommand(group.groupId, body.commandId, commandHash);
+                    groupStore.setCommandStatus(group.groupId, body.commandId, 'accepted', {
+                        childTaskId: child.taskId,
+                        commandSeq: seq,
+                    });
+                }
+                persist();
+                sendJson(res, 202, {
+                    childTaskId: child.taskId,
+                    commandSeq: seq,
+                    commandStatus: 'accepted',
+                });
                 return;
             }
             sendJson(res, 404, { error: 'not_found' });
@@ -1445,8 +1842,15 @@ export async function createRelay({
                 }
                 const pendingQuestion = session.events.find((event) => event.type === 'question-request'
                     && event.requestId === body.requestId);
-                if (!pendingQuestion
-                    || !answersMatchQuestions(body.answers, pendingQuestion.questions)) {
+                let questions = pendingQuestion?.questions ?? null;
+                if (!questions) {
+                    try {
+                        questions = hookStore.getRequest(body.requestId).questions;
+                    } catch {
+                        questions = null;
+                    }
+                }
+                if (!questions || !answersMatchQuestions(body.answers, questions)) {
                     sendJson(res, 400, { error: 'invalid_command_answers' });
                     return;
                 }
@@ -1576,8 +1980,10 @@ export async function createRelay({
                 sendJson(res, 409, { error: 'control_revision_stale' });
                 return;
             }
+            const maxContent = session.kind === 'managed'
+                && groupStore.findByChildSession(session.id) ? 2000 : 10000;
             if (typeof body.content !== 'string' || body.content.length === 0
-                || body.content.length > 10000) {
+                || body.content.length > maxContent) {
                 sendJson(res, 400, { error: 'invalid_message_content' });
                 return;
             }
@@ -1747,6 +2153,410 @@ export async function createRelay({
         sendJson(res, 404, { error: 'not_found' });
     }
 
+    function groupError(code, status = 400) {
+        return Object.assign(new Error(code), { code, status });
+    }
+
+    function groupReal(target) {
+        try {
+            return fs.realpathSync(target);
+        } catch {
+            return null;
+        }
+    }
+
+    function groupPathInside(root, candidate) {
+        const realRoot = groupReal(root);
+        const realCandidate = groupReal(candidate);
+        if (!realRoot || !realCandidate) return false;
+        const relative = path.relative(realRoot, realCandidate);
+        return relative === '' || (!relative.startsWith('..') && !path.isAbsolute(relative));
+    }
+
+    function ensureGroupTimer() {
+        if (groupTimer) return;
+        groupTimer = setInterval(() => {
+            hookStore.sweep();
+        }, 1000);
+        groupTimer.unref?.();
+    }
+
+    function groupSummary(group) {
+        const pendingParent = hookStore.listGroupRequests(group.groupId, ['pending_parent']);
+        const userPending = hookStore.listGroupRequests(group.groupId, ['user_pending']);
+        return {
+            ...groupStore.summary(group),
+            pendingParent: pendingParent.length,
+            userPending: userPending.length,
+        };
+    }
+
+    function sendGroupFailure(res, error) {
+        const status = error?.status || {
+            group_auth_failed: 401,
+            group_closed: 409,
+            group_paused: 409,
+            group_revision_stale: 409,
+            request_not_child: 404,
+            request_not_pending: 409,
+            parent_timeout: 409,
+            decision_nonce_invalid: 409,
+            action_fingerprint_mismatch: 409,
+            decision_forbidden: 403,
+            delegation_forbidden: 403,
+            decision_not_found: 404,
+            invalid_answers: 400,
+            command_id_conflict: 409,
+            group_child_mismatch: 404,
+            group_not_found: 404,
+            session_closed: 409,
+        }[error?.code] || 400;
+        sendJson(res, status, { error: error?.code || 'invalid_group_request' });
+    }
+
+    function authenticateGroup(token) {
+        try {
+            return groupStore.authenticate(token);
+        } catch (error) {
+            throw groupError('group_auth_failed', 401);
+        }
+    }
+
+    function groupParentUnavailable(group) {
+        const parent = sessions.get(group.parentSessionId);
+        return Boolean(!parent || parent.closedAt
+            || parent.managedState === 'stopped' || parent.managedState === 'failed');
+    }
+
+    function registerGroup(payload) {
+        if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+            throw groupError('invalid_group_registration');
+        }
+        const {
+            groupId, tokenHash, parentTaskId, parentSessionId, projectRoot,
+            children, state, revision,
+        } = payload;
+        if (typeof groupId !== 'string' || !/^grp_[a-f0-9]{16,64}$/.test(groupId)) {
+            throw groupError('group_id_invalid');
+        }
+        if (typeof tokenHash !== 'string' || !GROUP_TOKEN_RE.test(tokenHash)) {
+            throw groupError('group_token_invalid');
+        }
+        if (typeof parentTaskId !== 'string' || !TASK_ID_RE.test(parentTaskId)) {
+            throw groupError('group_parent_invalid');
+        }
+        if (typeof parentSessionId !== 'string' || parentSessionId.length === 0
+            || typeof projectRoot !== 'string' || !path.isAbsolute(projectRoot)
+            || !Array.isArray(children)
+            || !['active', 'paused', 'closed'].includes(state)
+            || !Number.isSafeInteger(revision) || revision < 1) {
+            throw groupError('invalid_group_registration');
+        }
+        let timing;
+        try {
+            timing = normalizeGroupTiming(payload.timing, groupStore.timing);
+        } catch {
+            throw groupError('invalid_group_timing');
+        }
+        const existing = groupStore.get(groupId);
+        if (existing && (existing.parentTaskId !== parentTaskId
+            || existing.parentSessionId !== parentSessionId)) {
+            throw groupError('group_parent_mismatch');
+        }
+        // State/token sync must survive parent or child closure. A matching
+        // existing group may be updated by the registry even when a session has
+        // closed (or was evicted); new groups and new children still require a
+        // live managed session.
+        const parent = sessions.get(parentSessionId);
+        if (!existing) {
+            if (!parent || parent.kind !== 'managed' || parent.closedAt
+                || parent.taskId !== parentTaskId
+                || typeof parent.managedCwd !== 'string') {
+                throw groupError('group_parent_invalid');
+            }
+            const parentReal = groupReal(parent.managedCwd);
+            const rootReal = groupReal(projectRoot);
+            if (!parentReal || !rootReal || parentReal !== rootReal) {
+                throw groupError('group_root_mismatch');
+            }
+        } else if (parent) {
+            if (parent.kind !== 'managed' || parent.taskId !== parentTaskId
+                || typeof parent.managedCwd !== 'string') {
+                throw groupError('group_parent_invalid');
+            }
+            if (!parent.closedAt) {
+                const parentReal = groupReal(parent.managedCwd);
+                const rootReal = groupReal(projectRoot);
+                if (!parentReal || !rootReal || parentReal !== rootReal) {
+                    throw groupError('group_root_mismatch');
+                }
+            }
+        } else if (existing.projectRoot !== projectRoot) {
+            throw groupError('group_root_mismatch');
+        }
+        if (children.length > 64) throw groupError('group_children_invalid');
+        const parentAsChild = groupStore.list().find((group) => group.groupId !== groupId
+            && group.children.some((entryChild) => entryChild.taskId === parentTaskId));
+        if (parentAsChild) throw groupError('group_parent_mismatch');
+        const normalizedChildren = [];
+        const seen = new Set();
+        for (const child of children) {
+            if (!child || typeof child !== 'object'
+                || typeof child.taskId !== 'string' || !TASK_ID_RE.test(child.taskId)
+                || typeof child.sessionId !== 'string' || child.sessionId.length === 0) {
+                throw groupError('group_children_invalid');
+            }
+            if (child.taskId === parentTaskId || seen.has(child.taskId)) {
+                throw groupError('group_children_invalid');
+            }
+            const childSession = sessions.get(child.sessionId);
+            const existingChild = existing?.children.some((entryChild) => (
+                entryChild.taskId === child.taskId
+                && entryChild.sessionId === child.sessionId
+            )) === true;
+            if (!childSession) {
+                if (!existingChild) throw groupError('group_child_mismatch');
+            } else {
+                if (childSession.kind !== 'managed' || childSession.taskId !== child.taskId
+                    || typeof childSession.managedCwd !== 'string') {
+                    throw groupError('group_child_mismatch');
+                }
+                if (childSession.closedAt && !existingChild) {
+                    throw groupError('group_child_mismatch');
+                }
+                if (!groupPathInside(projectRoot, childSession.managedCwd)
+                    && !childSession.closedAt) {
+                    throw groupError('group_child_outside_root');
+                }
+            }
+            const owner = groupStore.findByChildSession(child.sessionId);
+            if (owner && owner.groupId !== groupId) throw groupError('group_child_mismatch');
+            const ownerByTask = groupStore.findByChildTask(child.taskId);
+            if (ownerByTask && ownerByTask.groupId !== groupId) {
+                throw groupError('group_child_mismatch');
+            }
+            const childAsParent = groupStore.list().find((group) => (
+                group.groupId !== groupId && group.parentTaskId === child.taskId
+            ));
+            if (childAsParent) throw groupError('group_child_mismatch');
+            seen.add(child.taskId);
+            normalizedChildren.push({ taskId: child.taskId, sessionId: child.sessionId });
+        }
+        const tokenOwner = [...groupStore.groups.values()]
+            .find((group) => group.tokenHash === tokenHash && group.groupId !== groupId);
+        if (tokenOwner) throw groupError('group_token_invalid');
+
+        const previousChildren = existing
+            ? existing.children.map((child) => child.sessionId) : [];
+        const previousState = existing?.state || null;
+        const previousToken = existing?.tokenHash || null;
+        const group = groupStore.register({
+            groupId,
+            tokenHash,
+            parentTaskId,
+            parentSessionId,
+            projectRoot: realPath(projectRoot),
+            children: normalizedChildren,
+            state,
+            revision,
+            timing,
+        });
+        hookStore.setGroupBinding(parentSessionId, { groupId, role: 'parent' });
+        for (const child of group.children) {
+            hookStore.setGroupBinding(child.sessionId, { groupId, role: 'child' });
+        }
+        for (const sessionId of previousChildren) {
+            if (!group.children.some((child) => child.sessionId === sessionId)) {
+                hookStore.setGroupBinding(sessionId, null);
+            }
+        }
+        if (!existing) {
+            groupStore.audit(groupId, { type: 'group-created', actor: 'computer' });
+        }
+        if (previousToken && previousToken !== tokenHash) {
+            groupStore.audit(groupId, { type: 'group-token-rotated', actor: 'computer' });
+        }
+        if (previousState !== null && previousState !== state) {
+            const type = state === 'paused' ? 'group-paused'
+                : (state === 'closed' ? 'group-closed' : 'group-resumed');
+            groupStore.audit(groupId, { type, actor: 'computer' });
+        }
+        for (const child of group.children) {
+            if (!previousChildren.includes(child.sessionId)) {
+                groupStore.audit(groupId, {
+                    type: 'child-added', actor: 'computer', taskId: child.taskId,
+                });
+            }
+        }
+        if (state === 'closed') {
+            for (const request of hookStore.revokeGroup(groupId)) {
+                appendRequestStatus(request, 'revoked', 'system', 'deny');
+            }
+        }
+        ensureGroupTimer();
+        persist();
+        return group;
+    }
+
+    function handleGroupTransition(event) {
+        const request = event.request;
+        const group = groupStore.get(request.groupId);
+        if (!group) return;
+        const child = sessions.get(request.sessionId);
+        const latencyMs = Math.max(0, Date.now() - Date.parse(request.createdAt));
+        if (event.type === 'group-issued') {
+            groupStore.audit(group.groupId, {
+                type: 'parent-requested',
+                actor: 'system',
+                requestId: request.requestId,
+                taskId: request.taskId,
+                risk: request.risk,
+                trigger: request.trigger,
+            });
+            if (request.status === 'pending_parent') {
+                try {
+                    onGroupParentPending?.({
+                        groupId: group.groupId,
+                        requestId: request.requestId,
+                        parentTaskId: group.parentTaskId,
+                        parentSessionId: group.parentSessionId,
+                        childTaskId: request.taskId,
+                        childName: child?.managedName || request.taskId,
+                    });
+                } catch {
+                    // Wake is best effort; the parent inbox is authoritative.
+                }
+            } else {
+                groupStore.audit(group.groupId, {
+                    type: 'user-card',
+                    actor: 'system',
+                    requestId: request.requestId,
+                    taskId: request.taskId,
+                    risk: request.risk,
+                    trigger: request.trigger,
+                });
+                if (request.trigger === 'group_burst' && request.burstStarted) {
+                    notifyPush({
+                        type: 'group-burst',
+                        groupId: group.groupId,
+                        until: groupStore.burstState(group.groupId).until,
+                    });
+                }
+            }
+            schedulePersist();
+            return;
+        }
+        if (event.type === 'parent-decided') {
+            groupStore.audit(group.groupId, {
+                type: 'parent-decided',
+                actor: 'parent',
+                requestId: request.requestId,
+                taskId: request.taskId,
+                risk: request.risk,
+                decision: request.decision,
+                reason: request.reason,
+                latencyMs,
+                result: 'decided',
+            });
+            appendRequestStatus(request, 'decided', 'parent', request.decision);
+            if (request.decision === 'deny') groupStore.noteParentDeny(group.groupId);
+            schedulePersist();
+            return;
+        }
+        if (event.type === 'escalated') {
+            if (event.trigger === 'parent_escalated') {
+                groupStore.audit(group.groupId, {
+                    type: 'parent-decided',
+                    actor: 'parent',
+                    requestId: request.requestId,
+                    taskId: request.taskId,
+                    risk: request.risk,
+                    decision: 'escalate',
+                    reason: request.parentReason,
+                    latencyMs,
+                    result: 'user_pending',
+                });
+            }
+            groupStore.audit(group.groupId, {
+                type: event.trigger === 'parent_timeout' ? 'parent-timeout'
+                    : (event.trigger === 'parent_unavailable' ? 'parent-unavailable'
+                        : 'user-card'),
+                actor: 'system',
+                requestId: request.requestId,
+                taskId: request.taskId,
+                risk: request.risk,
+                trigger: event.trigger,
+                latencyMs,
+            });
+            appendGroupUserCard(request);
+            schedulePersist();
+            return;
+        }
+        if (event.type === 'group-invalidated') {
+            groupStore.audit(group.groupId, {
+                type: 'group-invalidated',
+                actor: 'system',
+                requestId: request.requestId,
+                taskId: request.taskId,
+                risk: request.risk,
+                reason: 'group_child_mismatch',
+                result: 'revoked',
+            });
+            schedulePersist();
+            return;
+        }
+        if (event.type === 'user-decided' || event.type === 'computer-decided') {
+            groupStore.audit(group.groupId, {
+                type: 'user-decided',
+                actor: request.actor,
+                requestId: request.requestId,
+                taskId: request.taskId,
+                risk: request.risk,
+                decision: request.decision,
+                reason: request.reason,
+                latencyMs,
+                result: 'decided',
+            });
+            appendRequestStatus(
+                request, 'decided', request.actor || 'user', request.decision,
+            );
+            schedulePersist();
+            return;
+        }
+        if (event.type === 'user-timeout') {
+            groupStore.audit(group.groupId, {
+                type: 'user-timeout',
+                actor: 'system',
+                requestId: request.requestId,
+                taskId: request.taskId,
+                risk: request.risk,
+                latencyMs,
+                result: 'expired',
+            });
+            appendRequestStatus(request, 'expired', 'system', 'deny');
+            groupUserTimeouts.push({
+                sessionId: request.sessionId,
+                taskId: request.taskId,
+                requestId: request.requestId,
+            });
+            if (groupUserTimeouts.length > 200) groupUserTimeouts.shift();
+            schedulePersist();
+            return;
+        }
+        if (event.type === 'group-expired') {
+            groupStore.audit(group.groupId, {
+                type: 'user-timeout',
+                actor: 'system',
+                requestId: request.requestId,
+                taskId: request.taskId,
+                risk: request.risk,
+                result: 'expired',
+            });
+            appendRequestStatus(request, 'expired', 'system', 'deny');
+            schedulePersist();
+        }
+    }
+
     function managedTaskInfo(session) {
         return {
             name: session.managedName || session.taskId || session.id,
@@ -1771,10 +2581,19 @@ export async function createRelay({
             .includes(session.managedState);
         const stale = activeState && Number.isFinite(updatedMs)
             && Date.now() - updatedMs > 120000;
+        const childGroup = groupStore.findByChildSession(session.id);
+        const parentGroup = groupStore.list()
+            .find((group) => group.parentSessionId === session.id) || null;
+        const group = childGroup || parentGroup;
         return {
             relaySessionId: session.id,
             taskId: session.taskId,
             kind: session.kind,
+            group: group ? {
+                groupId: group.groupId,
+                role: childGroup ? 'child' : 'parent',
+                state: group.state,
+            } : null,
             name: session.managedName,
             project: session.managedCwd
                 ? { cwd: session.managedCwd, label: path.basename(session.managedCwd) }
@@ -1796,7 +2615,13 @@ export async function createRelay({
                 notificationsMuted: Boolean(session.localPresent),
             },
             freshness: { lastActivityAt: updatedAt, stale },
-            guard: hookStore.burstState(session.id),
+            guard: {
+                ...hookStore.burstState(session.id),
+                ...(childGroup ? {
+                    groupApprovalBurstFrozen: groupStore.burstState(childGroup.groupId)
+                        .approvalBurstFrozen,
+                } : {}),
+            },
             updatedAt,
         };
     }
@@ -1810,7 +2635,17 @@ export async function createRelay({
             const pending = session.events.find((event) => (
                 event.type === 'permission-request' || event.type === 'question-request'
             ) && event.requestId === session.pendingPermission);
+            let pendingRequest = null;
             if (pending) {
+                try {
+                    pendingRequest = hookStore.getRequest(pending.requestId);
+                } catch {
+                    pendingRequest = null;
+                }
+            }
+            const waitingForParent = pendingRequest?.status === 'pending_parent';
+            if (pending && !waitingForParent) {
+                const grouped = Boolean(pendingRequest?.groupId);
                 items.push({
                     itemId: `inb_${pending.requestId}`,
                     kind: pending.type === 'question-request' ? 'question' : 'approval',
@@ -1824,6 +2659,14 @@ export async function createRelay({
                     createdAt: pending.at,
                     expiresAt: pending.expiresAt ?? null,
                     task: managedTaskInfo(session),
+                    groupId: pendingRequest?.groupId ?? pending.groupId ?? null,
+                    parentTaskId: pendingRequest?.parentTaskId ?? pending.parentTaskId ?? null,
+                    childTaskId: pending.childTaskId ?? session.taskId,
+                    childName: pending.childName ?? session.managedName,
+                    trigger: pendingRequest?.trigger ?? pending.trigger ?? null,
+                    parentDecision: pendingRequest?.parentDecision ?? pending.parentDecision ?? 'none',
+                    parentReason: pendingRequest?.parentReason ?? pending.parentReason ?? null,
+                    deadline: pendingRequest?.expiresAt ?? pending.expiresAt ?? null,
                     payload: {
                         summary: pending.detail || pending.tool || 'Decision required',
                         risk: pending.risk || null,
@@ -1831,8 +2674,25 @@ export async function createRelay({
                         nonce: pending.nonce || null,
                         actionFingerprint: pending.actionFingerprint || null,
                         questions: pending.questions || null,
+                        groupId: pending.groupId ?? null,
+                        parentTaskId: pending.parentTaskId ?? null,
+                        childTaskId: pending.childTaskId ?? session.taskId,
+                        childName: pending.childName ?? session.managedName,
+                        trigger: pending.trigger ?? null,
+                        parentDecision: pending.parentDecision ?? 'none',
+                        paths: pending.paths || [],
+                        diffSummary: pending.diffSummary ?? null,
+                        tests: pending.tests || [],
+                        riskReasons: pending.riskReasons || [],
+                        origin: pending.origin || 'model_proposed',
+                        deadline: pendingRequest?.expiresAt ?? pending.expiresAt ?? null,
+                        parentDeadline: pendingRequest?.parentDeadline ?? pending.parentDeadline ?? null,
+                        audit: grouped && pendingRequest
+                            ? groupStore.auditForRequest(pendingRequest.groupId, pending.requestId)
+                            : [],
                     },
-                    allowedActions: pending.allowedActions || [],
+                    allowedActions: grouped && pendingRequest
+                        ? pendingRequest.allowedActions : (pending.allowedActions || []),
                     dedupeKey: `request:${pending.requestId}`,
                 });
             }
@@ -1896,6 +2756,42 @@ export async function createRelay({
                 });
             }
         }
+        for (const group of groupStore.list()) {
+            for (const summary of groupStore.summariesFor(group.groupId)) {
+                if (Date.parse(summary.createdAt) < terminalCutoff) continue;
+                const parent = sessions.get(group.parentSessionId);
+                items.push({
+                    itemId: summary.itemId,
+                    kind: 'summary',
+                    relaySessionId: group.parentSessionId,
+                    taskId: group.parentTaskId,
+                    requestId: null,
+                    turnId: null,
+                    eventId: null,
+                    status: 'event',
+                    blockedAt: null,
+                    createdAt: summary.createdAt,
+                    expiresAt: null,
+                    groupId: group.groupId,
+                    parentTaskId: group.parentTaskId,
+                    childTaskId: null,
+                    childName: null,
+                    trigger: 'parent_denied_three_times',
+                    parentDecision: null,
+                    parentReason: null,
+                    deadline: null,
+                    task: managedTaskInfo(parent || {}),
+                    payload: {
+                        summary: summary.payload?.summary || 'parent_denied_three_times',
+                        risk: null,
+                        tool: null,
+                        count: summary.payload?.count ?? null,
+                    },
+                    allowedActions: [],
+                    dedupeKey: summary.itemId,
+                });
+            }
+        }
         items.sort((a, b) => {
             const aPending = a.status === 'pending';
             const bPending = b.status === 'pending';
@@ -1955,6 +2851,11 @@ export async function createRelay({
             decision_nonce_invalid: 409,
             action_fingerprint_mismatch: 409,
             TASK_ALREADY_REGISTERED: 409,
+            group_child_mismatch: 409,
+            group_paused: 409,
+            group_closed: 409,
+            parent_timeout: 409,
+            user_timeout: 409,
         }[error?.code] || 400;
         sendJson(res, status, { error: error?.code || 'invalid_hook_request' });
     }
@@ -1995,14 +2896,13 @@ export async function createRelay({
         return event;
     }
 
-    function appendManagedApproval(request) {
-        const session = sessions.get(request.sessionId);
-        if (!session) throw Object.assign(new Error('session_not_found'), { code: 'session_not_found' });
-        if (session.closedAt) throw Object.assign(new Error('session_closed'), { code: 'session_closed' });
-        const seq = session.nextEventSeq;
-        session.nextEventSeq += 1;
+    function buildApprovalEvent(request, session, seq) {
         const question = request.kind === 'question';
-        const event = {
+        const paths = [];
+        for (const key of ['file_path', 'path', 'notebook_path']) {
+            if (typeof request.action?.[key] === 'string') paths.push(request.action[key]);
+        }
+        return {
             seq,
             at: new Date().toISOString(),
             type: question ? 'question-request' : 'permission-request',
@@ -2012,26 +2912,77 @@ export async function createRelay({
             action: request.action,
             actionFingerprint: request.actionFingerprint,
             risk: request.risk,
+            riskReasons: [`risk_${request.risk}`],
             pinnedOwner: request.pinnedOwner,
             allowedActions: request.allowedActions,
             nonce: request.nonce,
             questions: question ? request.questions : undefined,
             status: 'pending',
             expiresAt: request.expiresAt,
+            groupId: request.groupId ?? null,
+            parentTaskId: request.parentTaskId ?? null,
+            childTaskId: request.taskId,
+            childName: session.managedName || request.taskId,
+            trigger: request.trigger ?? null,
+            parentDecision: request.parentDecision ?? 'none',
+            parentReason: request.parentReason ?? null,
+            parentDeadline: request.parentDeadline ?? null,
+            origin: 'model_proposed',
+            paths,
+            diffSummary: request.tool === 'Bash' ? null : `${request.tool} ${paths[0] || ''}`.trim(),
+            tests: [],
         };
-        session.events.push(event);
+    }
+
+    function appendManagedApproval(request, { silent = false } = {}) {
+        const session = sessions.get(request.sessionId);
+        if (!session) throw Object.assign(new Error('session_not_found'), { code: 'session_not_found' });
+        if (session.closedAt) throw Object.assign(new Error('session_closed'), { code: 'session_closed' });
+        const question = request.kind === 'question';
+        let seq = null;
+        if (!silent) {
+            seq = session.nextEventSeq;
+            session.nextEventSeq += 1;
+            session.events.push(buildApprovalEvent(request, session, seq));
+        }
         session.pendingPermission = request.requestId;
         session.pendingKind = question ? 'question' : 'permission';
         session.seenPermissions.add(request.requestId);
         session.managedState = question ? 'waiting_input' : 'waiting_approval';
         session.managedUpdatedAt = new Date().toISOString();
         appendRequestStatus(request, 'issued', 'system');
-        notifyPush({
-            type: 'approval',
-            kind: question ? 'question' : 'permission',
-            sessionId: session.id,
-            requestId: request.requestId,
-        });
+        if (!silent && request.trigger !== 'group_burst') {
+            notifyPush({
+                type: 'approval',
+                kind: question ? 'question' : 'permission',
+                sessionId: session.id,
+                requestId: request.requestId,
+            });
+        }
+        schedulePersist();
+        return seq;
+    }
+
+    // A pending-parent card is silent on the phone. It is appended only when
+    // the parent escalates, times out or is unavailable, so the chat card and
+    // the inbox card carry the same actionable allowedActions.
+    function appendGroupUserCard(request) {
+        const session = sessions.get(request.sessionId);
+        if (!session || session.closedAt) return null;
+        const seq = session.nextEventSeq;
+        session.nextEventSeq += 1;
+        session.events.push(buildApprovalEvent(request, session, seq));
+        session.managedState = request.kind === 'question'
+            ? 'waiting_input' : 'waiting_approval';
+        session.managedUpdatedAt = new Date().toISOString();
+        if (request.trigger !== 'group_burst') {
+            notifyPush({
+                type: 'approval',
+                kind: request.kind === 'question' ? 'question' : 'permission',
+                sessionId: session.id,
+                requestId: request.requestId,
+            });
+        }
         schedulePersist();
         return seq;
     }
@@ -2065,6 +3016,16 @@ export async function createRelay({
         session.events.push(event);
         if (maxEventsPerSession > 0 && session.events.length > maxEventsPerSession) {
             session.events.splice(0, session.events.length - maxEventsPerSession);
+        }
+        // A consumed allow/answer command becomes executed only after the child
+        // produces its next transcript event; a consumed deny is executed at
+        // consumption.
+        const queued = pendingGroupExecutions.get(sessionId);
+        if (queued && (body.type === 'assistant-message' || body.type === 'turn-end')) {
+            for (const entry of queued) {
+                groupStore.setCommandStatus(entry.groupId, entry.commandId, 'executed');
+            }
+            pendingGroupExecutions.delete(sessionId);
         }
         schedulePersist();
         return { seq: event.seq };
@@ -2149,6 +3110,11 @@ export async function createRelay({
             if (command.seq > previousCommand && command.seq <= commandSeq
                 && command.type === 'stop' && command.commandId) {
                 appendCommandStatus(session, command.commandId, 'executed');
+                if (command.groupId && command.groupCommandId) {
+                    groupStore.setCommandStatus(
+                        command.groupId, command.groupCommandId, 'executed',
+                    );
+                }
             }
         }
         persist();
@@ -2163,6 +3129,9 @@ export async function createRelay({
         );
         if (!command) return false;
         appendCommandStatus(session, command.commandId, 'failed', reason);
+        if (command.groupId && command.groupCommandId) {
+            groupStore.setCommandStatus(command.groupId, command.groupCommandId, 'failed', reason);
+        }
         persist();
         return true;
     }
@@ -2202,7 +3171,14 @@ export async function createRelay({
         managerToken: manager,
         get providerCatalog() { return normalizeProviderCatalog(providerSource()); },
         sessions,
+        groupStore,
         registerManagedTask,
+        registerGroup,
+        takeGroupUserTimeouts: () => {
+            const taken = groupUserTimeouts.splice(0);
+            if (taken.length > 0) persist();
+            return taken;
+        },
         setManagedState,
         appendManagedEvent,
         readManagedInput,
@@ -2219,6 +3195,10 @@ export async function createRelay({
             if (persistTimer) {
                 clearTimeout(persistTimer);
                 persistTimer = null;
+            }
+            if (groupTimer) {
+                clearInterval(groupTimer);
+                groupTimer = null;
             }
             let persistError = null;
             try {

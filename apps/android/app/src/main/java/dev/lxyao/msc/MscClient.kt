@@ -35,6 +35,9 @@ data class SessionInfo(
     val controlRevision: Long = 1,
     val localPresent: Boolean = false,
     val updatedAt: String? = null,
+    val groupId: String? = null,
+    val groupRole: String? = null,
+    val groupState: String? = null,
 )
 
 data class IssuedToken(val token: String, val ttlMs: Long)
@@ -48,6 +51,12 @@ data class InboxItem(
     val taskName: String,
     val risk: String?,
     val allowedActions: List<String>,
+    val groupId: String? = null,
+    val parentTaskId: String? = null,
+    val childTaskId: String? = null,
+    val childName: String? = null,
+    val trigger: String? = null,
+    val parentDecision: String? = null,
 )
 
 data class ProviderCatalog(val providers: List<Provider>, val tokenTtlMs: Long)
@@ -135,6 +144,9 @@ internal class MscClient : TokenRenewalClient {
                 controlRevision = item.optJSONObject("control")?.optLong("revision", 1) ?: 1,
                 localPresent = item.optJSONObject("control")?.optBoolean("localPresent", false) ?: false,
                 updatedAt = item.optString("updatedAt").ifEmpty { null },
+                groupId = item.optJSONObject("group")?.optString("groupId")?.ifEmpty { null },
+                groupRole = item.optJSONObject("group")?.optString("role")?.ifEmpty { null },
+                groupState = item.optJSONObject("group")?.optString("state")?.ifEmpty { null },
             )
         }
     }
@@ -156,6 +168,12 @@ internal class MscClient : TokenRenewalClient {
                 allowedActions = item.optJSONArray("allowedActions")?.let { actions ->
                     (0 until actions.length()).map { action -> actions.optString(action) }
                 } ?: emptyList(),
+                groupId = item.optString("groupId").ifEmpty { null },
+                parentTaskId = item.optString("parentTaskId").ifEmpty { null },
+                childTaskId = item.optString("childTaskId").ifEmpty { null },
+                childName = item.optString("childName").ifEmpty { null },
+                trigger = item.optString("trigger").ifEmpty { null },
+                parentDecision = item.optString("parentDecision").ifEmpty { null },
             )
         }
     }

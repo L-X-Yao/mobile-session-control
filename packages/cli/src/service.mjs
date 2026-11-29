@@ -119,6 +119,7 @@ function managedEnvForTask({ profile, task, stateHome, nativeHome }) {
         HOME: nativeHome,
         PATH: process.env.PATH || '/usr/local/bin:/usr/bin:/bin',
         TMPDIR: tmp,
+        XDG_STATE_HOME: path.dirname(stateHome),
         CLAUDE_CONFIG_DIR: configDir,
         ...profileProviderEnv(profile, readProfileKey(profile)),
         DISABLE_TELEMETRY: '1',
@@ -355,6 +356,7 @@ export async function runService(config) {
     let relay = null;
     let manager = null;
     let managedRegistry = null;
+    let managedRegistryRef = null;
     let managedInput = null;
     try {
         relay = await createRelay({
@@ -366,6 +368,7 @@ export async function runService(config) {
             onPairingChanged: config.pairingFile
                 ? () => writePairingFile(config.pairingFile, relay)
                 : null,
+            onGroupParentPending: (info) => managedRegistryRef?.wakeParent(info),
             tokenTtlMs: config.tokenTtlMs,
             rateLimit: config.rateLimit,
             rateLimitWindowMs: config.rateLimitWindowMs,
@@ -412,9 +415,24 @@ export async function runService(config) {
                 appendEvent: (sessionId, event) => relay.appendManagedEvent(sessionId, event),
                 pumpInput: (task, env) => managedInput.pump(task, env),
                 isClosed: (sessionId) => relay.isSessionClosed(sessionId),
+                registerGroup: (payload) => relay.registerGroup(payload),
+                notifyParent: (task, paths, info) => {
+                    const profile = profiles.get(task.profileId);
+                    if (!profile) return false;
+                    return managedInput.notify(
+                        task,
+                        managedEnvForTask({
+                            profile, task, stateHome, nativeHome: config.native.home,
+                        }),
+                        `[MSC] ${info.requestId} pending`,
+                    );
+                },
+                takeGroupUserTimeouts: () => relay.takeGroupUserTimeouts(),
+                stopInput: (taskId) => managedInput.kill(taskId),
                 scanMs: 2000,
                 onLog: (message) => log(`managed: ${message}`),
             });
+            managedRegistryRef = managedRegistry;
             managedRegistry.start();
             log(`managed: watching ${stateHome}`);
         }
