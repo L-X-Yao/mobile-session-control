@@ -31,7 +31,10 @@ The script writes mode 0600, refuses to overwrite without `--force`, requires
 absolute paths, and excludes `runs/`. It is safe while the service runs:
 `state.json` is replaced with an atomic rename, and `events.jsonl` only
 appends. A line being appended during the copy may be truncated, which does not
-affect state recovery.
+affect state recovery. The archive is written to a unique sibling created
+mode 0600, verified with `tar -tzf`, then atomically renamed; a handled failure
+keeps the previous archive and removes the temporary. A hard kill or power loss
+can leave a 0600 temporary sibling, but the previous archive is never touched.
 
 Run a restore drill after each backup or deployment change:
 
@@ -43,6 +46,24 @@ It extracts into a temporary directory, rejects unsafe entries and symlinks,
 checks owner-only modes, parses the JSON files and decrypts an encrypted
 snapshot with the archived `state.key` (or `--state-key-file`). It never touches
 the live service.
+
+## Automated daily backup
+
+`deploy/msc-backup.service.example` and `deploy/msc-backup.timer.example` are
+user-unit templates for a daily `backup-state` run. Replace the placeholders
+and copy both to `~/.config/systemd/user/`, then:
+
+```sh
+systemctl --user daemon-reload
+systemctl --user start msc-backup.service   # manual first run
+npm run restore:drill -- --backup /private/backup/msc-state.tgz
+systemctl --user enable --now msc-backup.timer
+```
+
+The service writes one latest archive (`msc-state.tgz`) with mode 0600. Keep an
+off-machine copy or add rotation outside the state directory. The repository
+does not install, enable or run the timer; that remains a local operator
+action.
 
 ## Restore
 

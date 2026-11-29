@@ -1,0 +1,24 @@
+# systemd --user oneshot backup template for Mobile Session Control.
+#
+# Copy to ~/.config/systemd/user/msc-backup.service and replace:
+#   @NODE@        absolute node executable
+#   @REPO@        absolute repository path
+#   @STATE_DIR@   private service state directory to archive
+#   @BACKUP_DIR@  private backup directory outside @STATE_DIR@
+#
+# This template is not installed by the repository. Enabling it is a local
+# operator action; start with a manual `systemctl --user start msc-backup`
+# and a restore drill before relying on the timer.
+[Unit]
+Description=Mobile Session Control state backup
+After=network.target
+
+[Service]
+Type=oneshot
+ExecStart=@NODE@ @REPO@/scripts/backup-state.mjs --state-dir @STATE_DIR@ --out @BACKUP_DIR@/msc-state.tgz --force
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=@BACKUP_DIR@
