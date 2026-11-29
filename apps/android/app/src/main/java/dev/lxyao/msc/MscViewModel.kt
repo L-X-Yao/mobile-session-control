@@ -250,7 +250,21 @@ class MscViewModel(application: Application) : AndroidViewModel(application) {
                             else -> "运行中"
                         }
                     }
-                    _state.update { it.copy(events = it.events + events, status = status) }
+                    val control = events.lastOrNull { it.type == "control-changed" }
+                    _state.update {
+                        it.copy(
+                            events = it.events + events,
+                            status = status,
+                            active = if (control != null) {
+                                it.active?.copy(
+                                    controlOwner = control.owner,
+                                    localPresent = control.localPresent ?: false,
+                                )
+                            } else {
+                                it.active
+                            },
+                        )
+                    }
                 }
             } catch (error: MscHttpException) {
                 if (error.status == 401 || error.status == 403) {
@@ -278,6 +292,10 @@ class MscViewModel(application: Application) : AndroidViewModel(application) {
         val base = store.baseUrl ?: return
         val text = current.input.trim()
         if (text.isEmpty()) return
+        if (session.localPresent) {
+            _state.update { it.copy(status = "电脑接管中，手机只读") }
+            return
+        }
         _state.update {
             it.copy(
                 input = "",
@@ -304,6 +322,10 @@ class MscViewModel(application: Application) : AndroidViewModel(application) {
         val session = _state.value.active ?: return
         val base = store.baseUrl ?: return
         val requestId = event.requestId ?: return
+        if (session.localPresent) {
+            _state.update { it.copy(status = "电脑接管中，手机只读") }
+            return
+        }
         viewModelScope.launch(Dispatchers.IO) {
             try {
                 val token = tokens(base).sessionToken(session.sessionId)

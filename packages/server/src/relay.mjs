@@ -1053,6 +1053,7 @@ export async function createRelay({
             const binding = hookStore.setOwner(session.id, owner);
             session.controlOwner = owner;
             session.controlRevision = binding.revision;
+            appendControlEvent(session);
             persist();
             sendJson(res, 200, {
                 owner: session.controlOwner,
@@ -1644,6 +1645,20 @@ export async function createRelay({
         };
     }
 
+    function appendControlEvent(session) {
+        const seq = session.nextEventSeq;
+        session.nextEventSeq += 1;
+        session.events.push({
+            seq,
+            at: new Date().toISOString(),
+            type: 'control-changed',
+            owner: session.controlOwner,
+            localPresent: session.localPresent,
+            revision: session.controlRevision,
+        });
+        schedulePersist();
+    }
+
     function setLocalPresence(sessionId, localPresent) {
         const session = sessions.get(sessionId);
         if (!session || session.kind !== 'managed') return false;
@@ -1654,6 +1669,7 @@ export async function createRelay({
             session.controlOwner = 'computer';
             session.controlRevision += 1;
         }
+        appendControlEvent(session);
         persist();
         return true;
     }

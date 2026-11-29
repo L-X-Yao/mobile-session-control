@@ -378,6 +378,13 @@ test('local presence blocks phone input but keeps Stop available', async (t) => 
     assert.equal(blocked.status, 403);
     assert.equal(blocked.body.error, 'control_denied');
 
+    const events = await json(`${relay.url}/v1/sessions/${sessionId}/events?after=0`, {
+        headers: { authorization: `Bearer ${clientToken}` },
+    });
+    const control = events.body.events.find((event) => event.type === 'control-changed');
+    assert.equal(control.owner, 'computer');
+    assert.equal(control.localPresent, true);
+
     const stop = await json(`${relay.url}/v1/sessions/${sessionId}/commands`, {
         method: 'POST',
         headers: {

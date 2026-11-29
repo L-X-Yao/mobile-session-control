@@ -66,6 +66,9 @@ data class MscEvent(
     val pinnedOwner: String? = null,
     val allowedActions: List<String> = emptyList(),
     val expiresAt: String? = null,
+    val owner: String? = null,
+    val localPresent: Boolean? = null,
+    val revision: Long? = null,
 )
 
 class MscHttpException(val status: Int, message: String) : Exception(message)
@@ -216,6 +219,9 @@ internal class MscClient : TokenRenewalClient {
                     (0 until array.length()).map { index -> array.optString(index) }
                 } ?: emptyList(),
                 expiresAt = item.optString("expiresAt").ifEmpty { null },
+                owner = item.optString("owner").ifEmpty { null },
+                localPresent = if (item.has("localPresent")) item.optBoolean("localPresent") else null,
+                revision = if (item.has("revision")) item.optLong("revision") else null,
             )
         }
     }
