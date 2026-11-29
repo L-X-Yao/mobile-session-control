@@ -76,7 +76,7 @@ async function main() {
     fs.writeFileSync(profileConfig, '{}\n', { mode: 0o600 });
     trust(home, config, work);
 
-    const target = path.join(run, 'tool-target');
+    const target = path.join(work, 'tool-target');
     const provider = await createFakeProvider({
         marker: 'E2E-OK',
         toolUse: QUESTION_MODE

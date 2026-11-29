@@ -56,6 +56,91 @@ function hookBody(sessionId, overrides = {}) {
     };
 }
 
+test('device revocation clears closed-session tokens across restart', async (t) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'msc-relay-revoke-'));
+    fs.chmodSync(dir, 0o700);
+    const stateFile = path.join(dir, 'relay.json');
+    let relay = await createRelay({ port: 0, stateFile });
+    t.after(async () => {
+        await relay.close().catch(() => {});
+        fs.rmSync(dir, { recursive: true, force: true });
+    });
+    const cwd = path.join(dir, 'work');
+    fs.mkdirSync(cwd, { mode: 0o700 });
+    const createManaged = async (suffix) => {
+        const created = await json(`${relay.url}/v1/sessions`, {
+            method: 'POST',
+            headers: {
+                authorization: `Bearer ${relay.managerToken}`,
+                'content-type': 'application/json',
+            },
+            body: JSON.stringify({
+                provider: {
+                    id: 'native-test', model: 'test-model', effort: 'low',
+                    transport: 'anthropic-compatible-sse',
+                },
+            }),
+        });
+        assert.equal(created.status, 201);
+        const taskId = `tsk_${suffix.repeat(32)}`;
+        const hookToken = suffix.repeat(64);
+        relay.registerManagedTask({
+            sessionId: created.body.sessionId, taskId, hookToken, cwd,
+        });
+        return { ...created.body, taskId, hookToken };
+    };
+    const active = await createManaged('a');
+    const closed = await createManaged('b');
+    const close = await json(`${relay.url}/v1/sessions/${closed.sessionId}/close`, {
+        method: 'POST',
+        headers: { authorization: `Bearer ${closed.clientToken}` },
+    });
+    assert.equal(close.status, 200);
+
+    const pair = await json(`${relay.url}/v1/pair`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ code: relay.pairingCode }),
+    });
+    assert.equal(pair.status, 200);
+    const revoked = await json(`${relay.url}/v1/device/revoke`, {
+        method: 'POST',
+        headers: { authorization: `Bearer ${pair.body.token}` },
+    });
+    assert.equal(revoked.status, 200);
+    for (const token of [active.clientToken, closed.clientToken]) {
+        const old = await json(`${relay.url}/v1/sessions/${active.sessionId}/events?after=0`, {
+            headers: { authorization: `Bearer ${token}` },
+        });
+        assert.equal(old.status, 401);
+    }
+
+    await relay.close();
+    relay = await createRelay({ port: 0, stateFile });
+    for (const token of [active.clientToken, closed.clientToken]) {
+        const old = await json(`${relay.url}/v1/sessions/${closed.sessionId}/events?after=0`, {
+            headers: { authorization: `Bearer ${token}` },
+        });
+        assert.equal(old.status, 401);
+    }
+    const hook = await json(`${relay.url}/v1/hooks/requests`, {
+        method: 'POST',
+        headers: {
+            authorization: `Bearer ${active.hookToken}`,
+            'content-type': 'application/json',
+        },
+        body: JSON.stringify({
+            sessionId: active.sessionId,
+            nativeSessionId: 'native-uuid',
+            toolUseId: 'toolu_after_revoke',
+            tool: 'Write',
+            action: { file_path: path.join(cwd, 'x') },
+            nonce: 'r'.repeat(16),
+        }),
+    });
+    assert.equal(hook.status, 201);
+});
+
 test('managed hook request, phone allow and consumed poll', async (t) => {
     const { relay, cwd, sessionId, clientToken, hookToken } = await setup(t);
     const created = await json(`${relay.url}/v1/hooks/requests`, {

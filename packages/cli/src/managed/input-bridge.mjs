@@ -5,6 +5,14 @@ import { stopManagedTask } from './native-bg.mjs';
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
+function ptyText(value) {
+    // Do not let a message drive the attach TUI with ESC/C0/C1 sequences.
+    return String(value)
+        .replace(/[\u0000-\u001f\u007f-\u009f]/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+}
+
 export class ManagedInputBridge {
     constructor({
         relay,
@@ -95,16 +103,16 @@ export class ManagedInputBridge {
         let messageSeq = input.messages.at(-1)?.seq ?? 0;
         let commandSeq = input.commands.at(-1)?.seq ?? 0;
         for (const message of input.messages) {
-            const text = String(message.content).replace(/\r?\n/g, ' ');
-            pty.child.stdin.write(`${text}\r`);
+            const text = ptyText(message.content);
+            if (text) pty.child.stdin.write(`${text}\r`);
         }
         for (const command of input.commands) {
             if (command.type !== 'question-answer') continue;
             const values = Object.values(command.answers || {}).flat();
             for (const value of values) {
-                if (typeof value === 'string' && value.length > 0) {
-                    pty.child.stdin.write(`${value.replace(/\r?\n/g, ' ')}\r`);
-                }
+                if (typeof value !== 'string') continue;
+                const text = ptyText(value);
+                if (text) pty.child.stdin.write(`${text}\r`);
             }
         }
         this.relay.ackManagedInput(sessionId, { messageSeq, commandSeq });

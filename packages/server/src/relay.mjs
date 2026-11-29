@@ -508,12 +508,16 @@ export async function createRelay({
             ? session.clientTokenIssuedAt : legacyIssuedAt;
         session.workerTokenIssuedAt = Number.isFinite(session.workerTokenIssuedAt)
             ? session.workerTokenIssuedAt : legacyIssuedAt;
-        tokens.set(session.clientToken, {
-            role: 'client', sessionId: session.id, issuedAt: session.clientTokenIssuedAt,
-        });
-        tokens.set(session.workerToken, {
-            role: 'worker', sessionId: session.id, issuedAt: session.workerTokenIssuedAt,
-        });
+        if (session.clientToken) {
+            tokens.set(session.clientToken, {
+                role: 'client', sessionId: session.id, issuedAt: session.clientTokenIssuedAt,
+            });
+        }
+        if (session.workerToken) {
+            tokens.set(session.workerToken, {
+                role: 'worker', sessionId: session.id, issuedAt: session.workerTokenIssuedAt,
+            });
+        }
     }
     if (evictClosedSessions()) persist();
 
@@ -706,7 +710,14 @@ export async function createRelay({
             if (active.length === 0) {
                 sessions.clear();
             } else {
-                for (const session of active) {
+                for (const session of sessions.values()) {
+                    if (session.closedAt) {
+                        // Closed-session history must not keep a device token
+                        // that hydration would restore after a restart.
+                        session.clientToken = '';
+                        session.mintedClientTokens = [];
+                        continue;
+                    }
                     hookStore.revokePending(session.id);
                     session.pendingPermission = null;
                     session.pendingKind = null;

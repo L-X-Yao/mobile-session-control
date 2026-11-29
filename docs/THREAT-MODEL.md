@@ -29,6 +29,33 @@ Status: design/security notes, not a production audit or a guarantee.
 5. **Real profiles**: wrapper/key-file paths stay in a private config; the Web
    provider catalog exposes only id/label/model/effort/transport/enabled.
 
+## Managed-task trust surface
+
+The managed path adds a local background session, a task-scoped hook, a phone
+client token, local presence and a transcript bridge. It does not add a public
+listener or a cloud dependency.
+
+| Asset | Location |
+|---|---|
+| Hook token | Task root `hook.token`, 0600; relay stores only its hash |
+| Task root and settings | `$XDG_STATE_HOME/msc/tasks/<taskId>/`, 0700; hook snapshot included |
+| Managed client token | Minted per session, bound to the paired device and session TTL |
+| Presence heartbeat | Task root `presence.json`, refreshed by the local attach path |
+| Transcript-derived events | Relay session events; stable event IDs, bounded reads |
+
+| Threat | Control |
+|---|---|
+| Hook token theft or replay | Hash-only storage, per-task token, single-use nonce/fingerprint decisions, TTL, expiry/revocation denied |
+| Risk under-classification | Deny-by-default Bash allow-list; task-scoped paths; compound, expansion, glob, unknown or unparseable Bash is high/computer-only; model cannot lower risk |
+| Fake or stale phone button | `allowedActions` computed at issue time; pinned owner; single pending request; decided/consumed lifecycle |
+| Phone input races the local writer | Presence heartbeat gates phone messages; Stop remains available; handoff increments control revision |
+| Device loss | Revocation clears pending decisions and client tokens for active and closed sessions, keeps the local task and hook, and requires re-pairing |
+| Managed config leaks into the real CLI | Dedicated per-profile `CLAUDE_CONFIG_DIR`; exact trust allowlist; no real-HOME fallback; task-scoped settings only |
+| Native daemon drift or death | Version/capability gate; `agents --json` identity match; missing task becomes `stopped` (`native_missing`) without auto-resume |
+| Hook code changes under a running task | The hook client is snapshotted into the task root at creation |
+| Input drives the attach TUI | C0/C1/ESC controls are stripped from phone messages and answers |
+| Approval burst or prompt injection | 10 requests/10 min burst freeze to computer-only; control-plane references in child tools are trust-boundary; no timeout auto-allow |
+
 ## Threats and controls
 
 | Threat | Control |
@@ -53,5 +80,12 @@ Status: design/security notes, not a production audit or a guarantee.
   traffic within the OS boundary; cgroup/PID namespace isolation is not present.
 - PID reuse, detached descendants and unreadable `/proc` entries remain
   fail-closed cleanup risks.
+- Managed background sessions run with the user's OS permissions, not a
+  per-task systemd sandbox; the hook classifier and manual permission mode are
+  the approval gate.
+- The Bash allow-list is conservative, not a proof: an allowlisted test command
+  can still execute project code with side effects.
+- The P1 parent/child delegation channel is not implemented; no parent can
+  approve a child yet.
 - Real phone, real provider, public/Tailscale exposure and 24-hour reliability
   remain `NO_DATA` unless separately authorized and observed.

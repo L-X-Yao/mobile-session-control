@@ -17,6 +17,7 @@ import {
     writeTask,
 } from '../src/managed/task-root.mjs';
 import {
+    assertClaudeCapabilities,
     attachArgs,
     parseAgents,
     parseBackgroundStart,
@@ -77,6 +78,13 @@ test('createTaskRoot writes a private task, hook token and fail-closed settings'
     const script = fs.readFileSync(paths.hookScript, 'utf8');
     assert.match(script, /runHookMain/);
     assert.match(script, /process\.exit/);
+    assert.match(script, /from '\.\/hook-client\.mjs'/);
+    const snapshot = path.join(paths.root, 'hooks', 'hook-client.mjs');
+    assert.equal(fs.statSync(snapshot).mode & 0o777, 0o600);
+    assert.equal(
+        fs.readFileSync(snapshot, 'utf8'),
+        fs.readFileSync(new URL('../src/managed/hook-client.mjs', import.meta.url), 'utf8'),
+    );
     const result = spawnSync(process.execPath, [paths.hookScript], { input: '', encoding: 'utf8' });
     assert.equal(result.status, 2);
     assert.match(result.stderr, /MSC_HOOK_RELAY_NOT_CONFIGURED/);
@@ -153,6 +161,32 @@ test('native background output and agents are parsed strictly', () => {
     assert.throws(() => parseAgents('{}'), /AGENTS_JSON_INVALID/);
     assert.deepEqual(attachArgs('f5e865ff'), ['attach', 'f5e865ff']);
     assert.throws(() => attachArgs('bad'), /SHORT_ID_INVALID/);
+});
+
+test('managed start rejects an old Claude or a missing capability', () => {
+    const capabilityRun = (version, help) => (claudePath, args) => {
+        if (args[0] === '--version') return { status: 0, stdout: `${version}\n`, stderr: '' };
+        if (args[0] === '--help') return { status: 0, stdout: `${help}\n`, stderr: '' };
+        return { status: 0, stdout: '', stderr: '' };
+    };
+    const base = {
+        claudePath: process.execPath,
+        env: {},
+        cwd: '/tmp/work',
+    };
+    const version = assertClaudeCapabilities({
+        ...base,
+        run: capabilityRun('2.1.332 (Claude Code)', '--bg attach agents logs stop'),
+    });
+    assert.equal(version.text, '2.1.332 (Claude Code)');
+    assert.throws(() => assertClaudeCapabilities({
+        ...base,
+        run: capabilityRun('2.1.331 (Claude Code)', '--bg attach agents logs stop'),
+    }), /unsupported_claude_version/);
+    assert.throws(() => assertClaudeCapabilities({
+        ...base,
+        run: capabilityRun('2.1.332 (Claude Code)', 'attach agents logs stop'),
+    }), /unsupported_claude_version/);
 });
 
 test('startManagedTask builds the expected command and parses the id', () => {

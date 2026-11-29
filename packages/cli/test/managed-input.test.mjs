@@ -86,6 +86,20 @@ test('question answers are written and stop kills the PTY', async (t) => {
     assert.equal(acked().commandSeq, 2);
 });
 
+test('control characters cannot drive the attach TUI', async (t) => {
+    const input = {
+        current: {
+            messages: [{ seq: 1, content: 'run\u001b[2Jnow\nplease' }],
+            commands: [{ seq: 1, type: 'question-answer', answers: { q: 'yes\u0007no' } }],
+            messageSeq: 1,
+            commandSeq: 1,
+        },
+    };
+    const { bridge, child } = makeBridge(t, input);
+    await bridge.pump(TASK, {});
+    assert.deepEqual(child.stdin.written, ['run [2Jnow please\r', 'yes no\r']);
+});
+
 test('empty input does not spawn an attach client', async (t) => {
     const input = {
         current: { messages: [], commands: [], messageSeq: 0, commandSeq: 0 },

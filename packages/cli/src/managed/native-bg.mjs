@@ -74,6 +74,22 @@ export function getClaudeVersion({ claudePath, env, cwd, run = defaultRun }) {
     return { text, major: Number(match[1]), minor: Number(match[2]), patch: Number(match[3]) };
 }
 
+export function assertClaudeCapabilities({ claudePath, env, cwd, run = defaultRun }) {
+    assertClaudePath(claudePath);
+    const version = getClaudeVersion({ claudePath, env, cwd, run });
+    const tooOld = version.major < 2
+        || (version.major === 2 && (version.minor < 1
+            || (version.minor === 1 && version.patch < 332)));
+    if (tooOld) fail('unsupported_claude_version');
+    const help = run(claudePath, ['--help'], { env, cwd, timeout: 10000 });
+    if (help.status !== 0) fail('unsupported_claude_version');
+    const text = `${help.stdout || ''}\n${help.stderr || ''}`;
+    for (const capability of ['--bg', 'attach', 'agents', 'logs', 'stop']) {
+        if (!text.includes(capability)) fail('unsupported_claude_version');
+    }
+    return version;
+}
+
 export function startManagedTask({
     claudePath,
     env,

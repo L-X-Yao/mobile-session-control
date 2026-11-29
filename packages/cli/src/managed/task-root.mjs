@@ -75,14 +75,19 @@ export function taskPaths(stateHome, taskId) {
 }
 
 function hookScript() {
-    const client = new URL('./hook-client.mjs', import.meta.url).href;
+    // The client is copied next to this script at task creation, so a later
+    // repository update cannot change a running task's hook behavior.
     return `#!/usr/bin/env node
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { runHookMain } from ${JSON.stringify(client)};
+import { runHookMain } from './hook-client.mjs';
 const taskRoot = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 process.exit(await runHookMain({ taskRoot }));
 `;
+}
+
+function hookClientSource() {
+    return fs.readFileSync(new URL('./hook-client.mjs', import.meta.url));
 }
 
 export function createTaskRoot({
@@ -133,6 +138,7 @@ export function createTaskRoot({
     };
     privateFile(paths.taskFile, `${JSON.stringify(task, null, 2)}\n`);
     privateFile(paths.hookTokenFile, `${crypto.randomBytes(32).toString('hex')}\n`);
+    privateFile(path.join(paths.root, 'hooks', 'hook-client.mjs'), hookClientSource());
     privateFile(paths.hookScript, hookScript());
     fs.chmodSync(paths.hookScript, 0o700);
     privateFile(paths.hookSettings, `${JSON.stringify({

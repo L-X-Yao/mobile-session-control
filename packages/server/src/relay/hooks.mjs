@@ -57,23 +57,94 @@ function actionPath(action) {
     return null;
 }
 
-function classifyBash(command) {
+const READ_ONLY_BASH = new Set(['ls', 'pwd', 'cat', 'head', 'tail', 'wc', 'grep', 'rg']);
+const WRITE_BASH = new Set(['touch', 'mkdir']);
+const TEST_BASH = new Set(['npm test', 'npm run test', 'npm run lint', 'pytest', 'cargo test']);
+const GIT_READ = new Set(['status', 'diff', 'log', 'show']);
+const SHELL_META = /[|;&<>`$\\\n\r*?\[\]{}()!~]/;
+
+function tokenizeBash(command) {
+    const tokens = [];
+    let current = '';
+    let quote = null;
+    for (const ch of command) {
+        if (quote) {
+            if (ch === quote) quote = null;
+            else current += ch;
+            continue;
+        }
+        if (ch === "'" || ch === '"') {
+            quote = ch;
+            continue;
+        }
+        if (/\s/.test(ch)) {
+            if (current) {
+                tokens.push(current);
+                current = '';
+            }
+            continue;
+        }
+        current += ch;
+    }
+    if (quote) return null;
+    if (current) tokens.push(current);
+    return tokens;
+}
+
+function allPathsInside(cwd, tokens, start = 0) {
+    for (const token of tokens.slice(start)) {
+        if (token.startsWith('-')) continue;
+        if (!pathInside(cwd, token)) return false;
+    }
+    return true;
+}
+
+function classifyBash(command, cwd) {
     if (typeof command !== 'string' || command.trim().length === 0) return 'high';
     if (/\bclaude\s+(?:--bg|remote-control|attach)\b/.test(command)) return 'trust_boundary';
-    if (/[|;&<>`]|\$\(|\n/.test(command)) return 'high';
-    if (/\b(?:rm|dd|mkfs|shutdown|reboot|sudo|chmod|chown|kill|pkill|curl|wget|ssh|scp)\b/.test(command)) {
-        return 'high';
+    // Deny-by-default: only a small allow-list can be medium. Shell
+    // metacharacters, expansions, globs and absolute/outside paths are high,
+    // because the classifier is the only gate for an unsandboxed task.
+    if (SHELL_META.test(command)) return 'high';
+    const tokens = tokenizeBash(command.trim());
+    if (!tokens || tokens.length === 0) return 'high';
+    const name = tokens[0];
+    if (name.includes('/')) return 'high';
+    const normalized = tokens.join(' ');
+    if (TEST_BASH.has(normalized)) return 'medium';
+    if (name === 'pwd') {
+        return tokens.length === 1 ? 'medium' : 'high';
     }
-    if (/\bgit\s+(?:push|reset|clean)\b/.test(command)) return 'high';
-    if (/\b(?:npm|pnpm|yarn)\s+(?:install|publish)\b/.test(command)) return 'high';
-    return 'medium';
+    if (READ_ONLY_BASH.has(name)) {
+        return allPathsInside(cwd, tokens, 1) ? 'medium' : 'high';
+    }
+    if (name === 'git') {
+        const sub = tokens[1];
+        if (!GIT_READ.has(sub)) return 'high';
+        const unsafeGit = tokens.some((token) => token === '-C' || token === '--git-dir'
+            || token === '--work-tree' || token === '-o' || token.startsWith('--output')
+            || token === '--ext-diff' || token === '--textconv'
+            || token === '--no-textconv' || token === '-c' || token === '--config-env');
+        if (unsafeGit) return 'high';
+        return allPathsInside(cwd, tokens, 2) ? 'medium' : 'high';
+    }
+    if (WRITE_BASH.has(name)) {
+        const allowedOptions = name === 'touch' ? new Set(['-c']) : new Set(['-p']);
+        if (tokens.slice(1).some((token) => token.startsWith('-') && !allowedOptions.has(token))) {
+            return 'high';
+        }
+        const paths = tokens.slice(1).filter((token) => !token.startsWith('-'));
+        if (paths.length === 0) return 'high';
+        return allPathsInside(cwd, paths) ? 'medium' : 'high';
+    }
+    return 'high';
 }
 
 export function classifyRisk({ tool, action, cwd }) {
     if (typeof tool !== 'string' || tool.length === 0) return 'high';
     if (tool === 'AskUserQuestion') return 'question';
     if (tool.startsWith('mcp__')) return 'trust_boundary';
-    if (tool === 'Bash') return classifyBash(action?.command);
+    if (tool === 'Bash') return classifyBash(action?.command, cwd);
     if (READ_TOOLS.has(tool)) {
         const target = actionPath(action);
         if (target && cwd && pathInside(cwd, target)) return 'auto';

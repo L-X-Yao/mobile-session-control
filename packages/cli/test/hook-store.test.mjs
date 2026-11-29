@@ -225,6 +225,56 @@ test('MCP tools, outside paths and unparseable Bash are never auto', () => {
     assert.deepEqual(allowedActionsFor('medium', 'computer'), ['stop', 'handoff']);
 });
 
+test('Bash medium is deny-by-default and task-scoped', () => {
+    const cwd = '/tmp/task';
+    const high = [
+        'cp ~/.ssh/id_ed25519 ./x',
+        'cp /etc/passwd ./x',
+        'mv /tmp/x ./y',
+        'tee out',
+        'ln -s /etc/passwd ./x',
+        'rsync /etc/passwd ./x',
+        'nc host 80',
+        'bash script.sh',
+        'python x.py',
+        'cat /etc/passwd',
+        'cat ../secret',
+        'touch /tmp/x',
+        'touch ../x',
+        'ls ~',
+        'echo hi',
+        'git branch',
+        'git -C /tmp status',
+        'git diff --output=/tmp/x',
+        'git diff --ext-diff',
+        'npm test -- --watch',
+    ];
+    for (const command of high) {
+        assert.equal(classifyRisk({ tool: 'Bash', action: { command }, cwd }), 'high', command);
+    }
+    const medium = [
+        'ls -la',
+        'pwd',
+        'cat file',
+        'cat "file with space"',
+        'grep -n pattern file',
+        'touch target',
+        "touch '/tmp/task/target'",
+        'mkdir -p sub',
+        'git status',
+        'git diff --stat',
+        'git log --oneline -5',
+        'git show HEAD',
+        'npm test',
+        'npm run lint',
+        'pytest',
+        'cargo test',
+    ];
+    for (const command of medium) {
+        assert.equal(classifyRisk({ tool: 'Bash', action: { command }, cwd }), 'medium', command);
+    }
+});
+
 test('computer-pinned requests reject phone decisions and accept local decisions', (t) => {
     const { store, cwd } = makeStore(t);
     store.setOwner(SESSION, 'computer');

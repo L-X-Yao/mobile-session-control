@@ -79,7 +79,7 @@ async function createContext(label) {
     fs.writeFileSync(profileConfig, '{}\n', { mode: 0o600 });
     trust(home, config, work);
 
-    const target = path.join(run, 'tool-target');
+    const target = path.join(work, 'tool-target');
     const provider = await createFakeProvider({
         marker: 'FAILURE-E2E',
         toolUse: { name: 'Bash', input: { command: `touch '${target}'` } },

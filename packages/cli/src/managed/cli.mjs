@@ -17,7 +17,12 @@ import {
     trustCwd,
     writeTask,
 } from './task-root.mjs';
-import { startManagedTask, stopManagedTask, attachArgs } from './native-bg.mjs';
+import {
+    assertClaudeCapabilities,
+    startManagedTask,
+    stopManagedTask,
+    attachArgs,
+} from './native-bg.mjs';
 
 function fail(code) {
     const error = new Error(code);
@@ -158,6 +163,16 @@ function commandStart(stateHome, options) {
     }
     const model = options.model || profile.defaultModel;
     if (!model) fail('MSC_MODEL_REQUIRED');
+    const claudePath = resolveClaudePath();
+    try {
+        assertClaudeCapabilities({ claudePath, env: process.env, cwd });
+    } catch (error) {
+        if (['unsupported_claude_version', 'CLAUDE_VERSION_FAILED', 'CLAUDE_VERSION_INVALID']
+            .includes(error.code)) {
+            fail('unsupported_claude_version');
+        }
+        throw error;
+    }
     const name = options.name || newTaskName();
     const taskId = newTaskId();
     const { paths, task } = createTaskRoot({
@@ -170,7 +185,6 @@ function commandStart(stateHome, options) {
         profileConfigPath: options.profiles,
     });
     const env = managedEnv({ stateHome, profile, taskRoot: paths });
-    const claudePath = resolveClaudePath();
     try {
         const started = startManagedTask({
             claudePath,
