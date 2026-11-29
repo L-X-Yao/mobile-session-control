@@ -172,9 +172,39 @@ class MscViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
         if (store.sessionToken(session.sessionId) == null) {
-            _state.update { it.copy(error = "此会话缺少 client token，请从创建它的客户端打开") }
+            val base = store.baseUrl ?: return
+            val device = store.deviceToken ?: run {
+                _state.update { it.copy(error = "token 失效，请重新配对") }
+                return
+            }
+            if (session.kind != "managed") {
+                _state.update { it.copy(error = "此会话缺少 client token，请从创建它的客户端打开") }
+                return
+            }
+            _state.update { it.copy(busy = true, error = null, status = "领取任务 token") }
+            viewModelScope.launch(Dispatchers.IO) {
+                try {
+                    val issued = client.mintClientToken(base, device, session.sessionId)
+                    store.saveSessionToken(
+                        session.sessionId,
+                        issued.token,
+                        0L,
+                        System.currentTimeMillis(),
+                    )
+                    _state.update { it.copy(busy = false) }
+                    openReadySession(session)
+                } catch (error: Exception) {
+                    _state.update {
+                        it.copy(busy = false, error = error.message, status = "打开失败")
+                    }
+                }
+            }
             return
         }
+        openReadySession(session)
+    }
+
+    private fun openReadySession(session: SessionInfo) {
         pollJob?.cancel()
         _state.update {
             it.copy(
@@ -275,7 +305,15 @@ class MscViewModel(application: Application) : AndroidViewModel(application) {
             try {
                 val token = tokens(base).sessionToken(session.sessionId)
                     ?: throw IllegalStateException("token 失效，请重新配对")
-                client.permissionDecision(base, token, session.sessionId, requestId, decision)
+                client.permissionDecision(
+                    base,
+                    token,
+                    session.sessionId,
+                    requestId,
+                    decision,
+                    event.nonce,
+                    event.actionFingerprint,
+                )
                 _state.update {
                     it.copy(
                         status = if (decision == "allow") "已允许" else "已拒绝",

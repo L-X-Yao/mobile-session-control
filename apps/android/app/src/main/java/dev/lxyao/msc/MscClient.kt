@@ -24,6 +24,15 @@ data class SessionInfo(
     val closed: Boolean,
     val pendingKind: String?,
     val eventCount: Int,
+    val kind: String = "standard",
+    val taskId: String? = null,
+    val name: String? = null,
+    val state: String? = null,
+    val profile: String? = null,
+    val model: String? = null,
+    val controlOwner: String? = null,
+    val localPresent: Boolean = false,
+    val updatedAt: String? = null,
 )
 
 data class IssuedToken(val token: String, val ttlMs: Long)
@@ -40,6 +49,12 @@ data class MscEvent(
     val status: String? = null,
     val error: String? = null,
     val questions: JSONArray? = null,
+    val nonce: String? = null,
+    val actionFingerprint: String? = null,
+    val risk: String? = null,
+    val pinnedOwner: String? = null,
+    val allowedActions: List<String> = emptyList(),
+    val expiresAt: String? = null,
 )
 
 class MscHttpException(val status: Int, message: String) : Exception(message)
@@ -84,12 +99,35 @@ internal class MscClient : TokenRenewalClient {
             SessionInfo(
                 sessionId = item.optString("sessionId"),
                 providerId = provider?.optString("id") ?: "unknown",
-                providerLabel = provider?.optString("id") ?: "unknown",
+                providerLabel = item.optString("name").ifEmpty {
+                    item.optString("profile").ifEmpty { provider?.optString("id") ?: "unknown" }
+                },
                 closed = item.optBoolean("closed", false),
                 pendingKind = item.optString("pendingKind").ifEmpty { null },
                 eventCount = item.optInt("eventCount", 0),
+                kind = item.optString("kind", "standard"),
+                taskId = item.optString("taskId").ifEmpty { null },
+                name = item.optString("name").ifEmpty { null },
+                state = item.optString("state").ifEmpty { null },
+                profile = item.optString("profile").ifEmpty { null },
+                model = item.optString("model").ifEmpty { null },
+                controlOwner = item.optJSONObject("control")?.optString("owner")?.ifEmpty { null },
+                localPresent = item.optJSONObject("control")?.optBoolean("localPresent", false) ?: false,
+                updatedAt = item.optString("updatedAt").ifEmpty { null },
             )
         }
+    }
+
+    fun mintClientToken(baseUrl: String, token: String, sessionId: String): IssuedToken {
+        val response = request(
+            baseUrl,
+            "/v1/sessions/$sessionId/client-token",
+            token,
+            "POST",
+            null,
+        )
+        val minted = response.optString("clientToken").ifEmpty { error("invalid_client_token") }
+        return IssuedToken(minted, 0)
     }
 
     fun createSession(
@@ -138,6 +176,14 @@ internal class MscClient : TokenRenewalClient {
                 status = item.optString("status").ifEmpty { null },
                 error = item.optString("error").ifEmpty { null },
                 questions = item.optJSONArray("questions"),
+                nonce = item.optString("nonce").ifEmpty { null },
+                actionFingerprint = item.optString("actionFingerprint").ifEmpty { null },
+                risk = item.optString("risk").ifEmpty { null },
+                pinnedOwner = item.optString("pinnedOwner").ifEmpty { null },
+                allowedActions = item.optJSONArray("allowedActions")?.let { array ->
+                    (0 until array.length()).map { index -> array.optString(index) }
+                } ?: emptyList(),
+                expiresAt = item.optString("expiresAt").ifEmpty { null },
             )
         }
     }
@@ -158,16 +204,21 @@ internal class MscClient : TokenRenewalClient {
         sessionId: String,
         requestId: String,
         decision: String,
+        nonce: String? = null,
+        actionFingerprint: String? = null,
     ) {
+        val body = JSONObject()
+            .put("type", "permission-decision")
+            .put("requestId", requestId)
+            .put("decision", decision)
+        if (nonce != null) body.put("nonce", nonce)
+        if (actionFingerprint != null) body.put("actionFingerprint", actionFingerprint)
         request(
             baseUrl,
             "/v1/sessions/$sessionId/commands",
             token,
             "POST",
-            JSONObject()
-                .put("type", "permission-decision")
-                .put("requestId", requestId)
-                .put("decision", decision),
+            body,
         )
     }
 
