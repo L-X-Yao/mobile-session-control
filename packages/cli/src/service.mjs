@@ -158,6 +158,18 @@ function integerOption(value, field, min, max) {
     return value;
 }
 
+function pushQuietHours(value) {
+    if (value === undefined || value === null) return null;
+    if (typeof value !== 'object' || Array.isArray(value)
+        || !Number.isInteger(value.startHour) || !Number.isInteger(value.endHour)
+        || value.startHour < 0 || value.startHour > 23
+        || value.endHour < 0 || value.endHour > 23
+        || value.startHour === value.endHour) {
+        throw new Error('SERVICE_PUSH_QUIET_HOURS_INVALID');
+    }
+    return { startHour: value.startHour, endHour: value.endHour };
+}
+
 export function loadServiceConfig(configPath) {
     const resolved = absolutePath(configPath, 'CONFIG_PATH');
     assertPrivateConfig(resolved);
@@ -194,6 +206,10 @@ export function loadServiceConfig(configPath) {
     const persistDelayMs = integerOption(
         parsed.persistDelayMs, 'PERSIST_DELAY_MS', 0, 5000,
     ) ?? 250;
+    const pushPerTaskIntervalMs = integerOption(
+        parsed.pushPerTaskIntervalMs, 'PUSH_PER_TASK_INTERVAL_MS', 0, 86_400_000,
+    ) ?? 60_000;
+    const quietHours = pushQuietHours(parsed.pushQuietHours);
     const stateFile = optionalAbsolute(parsed.stateFile, 'STATE_FILE');
     const stateKeyFile = optionalAbsolute(parsed.stateKeyFile, 'STATE_KEY_FILE');
     const pairingFile = optionalAbsolute(parsed.pairingFile, 'PAIRING_FILE');
@@ -226,6 +242,8 @@ export function loadServiceConfig(configPath) {
         eventLog,
         eventLogMaxBytes,
         eventLogKeep,
+        pushPerTaskIntervalMs,
+        pushQuietHours: quietHours,
     };
     if (parsed.mode === 'fake') {
         if (parsed.native !== undefined) throw new Error('SERVICE_NATIVE_REQUIRES_REAL');
@@ -369,6 +387,8 @@ export async function runService(config) {
                 ? () => writePairingFile(config.pairingFile, relay)
                 : null,
             onGroupParentPending: (info) => managedRegistryRef?.wakeParent(info),
+            pushQuietHours: config.pushQuietHours,
+            pushPerTaskIntervalMs: config.pushPerTaskIntervalMs,
             tokenTtlMs: config.tokenTtlMs,
             rateLimit: config.rateLimit,
             rateLimitWindowMs: config.rateLimitWindowMs,

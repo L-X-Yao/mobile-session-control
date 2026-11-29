@@ -1,11 +1,15 @@
 package dev.lxyao.msc
 
 import android.Manifest
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
+import android.speech.RecognizerIntent
+import android.speech.SpeechRecognizer
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.biometric.BiometricManager
 import androidx.biometric.BiometricPrompt
 import androidx.core.content.ContextCompat
@@ -416,6 +420,45 @@ private fun SessionCard(session: SessionInfo, state: UiState, model: MscViewMode
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun ChatScreen(state: UiState, model: MscViewModel) {
+    val context = LocalContext.current
+    val offlineSpeech = remember {
+        Build.VERSION.SDK_INT >= 31
+            && runCatching { SpeechRecognizer.isOnDeviceRecognitionAvailable(context) }
+                .getOrDefault(false)
+    }
+    val speechIntent = remember {
+        Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+            putExtra(
+                RecognizerIntent.EXTRA_LANGUAGE_MODEL,
+                RecognizerIntent.LANGUAGE_MODEL_FREE_FORM,
+            )
+            // Never fall back to a cloud recognizer: the button is disabled
+            // when the on-device model is unavailable.
+            putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
+        }
+    }
+    val speechLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.StartActivityForResult(),
+    ) { result ->
+        val text = result.data
+            ?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)
+            ?.firstOrNull()
+        if (!text.isNullOrBlank()) model.appendInput(text)
+    }
+    val permissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission(),
+    ) { granted ->
+        if (granted) speechLauncher.launch(speechIntent)
+    }
+    val startVoice = {
+        if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO)
+            == PackageManager.PERMISSION_GRANTED
+        ) {
+            speechLauncher.launch(speechIntent)
+        } else {
+            permissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+        }
+    }
     val listState = rememberLazyListState()
     LaunchedEffect(state.events.size) {
         if (state.events.isNotEmpty()) listState.animateScrollToItem(state.events.size - 1)
@@ -461,6 +504,12 @@ private fun ChatScreen(state: UiState, model: MscViewModel) {
                     modifier = Modifier.weight(1f),
                 )
                 Spacer(Modifier.width(8.dp))
+                TextButton(
+                    onClick = startVoice,
+                    enabled = offlineSpeech && !state.busy,
+                ) {
+                    Text(if (offlineSpeech) "语音" else "无离线语音")
+                }
                 Button(onClick = model::send) { Text("发送") }
             }
         },

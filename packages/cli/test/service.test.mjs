@@ -349,6 +349,18 @@ test('service config rejects unsafe or incomplete files', async (t) => {
     assert.equal(loaded.mode, 'fake');
     assert.equal(loaded.port, 0);
     assert.equal(loaded.pollMs, 250);
+    assert.equal(loaded.pushPerTaskIntervalMs, 60_000);
+    assert.equal(loaded.pushQuietHours, null);
+    const quiet = loadServiceConfig(writeConfig(dir, {
+        ...base, pushQuietHours: { startHour: 22, endHour: 7 },
+    }, 'quiet.json'));
+    assert.deepEqual(quiet.pushQuietHours, { startHour: 22, endHour: 7 });
+    assert.throws(
+        () => loadServiceConfig(writeConfig(dir, {
+            ...base, pushQuietHours: { startHour: 22, endHour: 22 },
+        }, 'quiet-bad.json')),
+        /SERVICE_PUSH_QUIET_HOURS_INVALID/,
+    );
 
     assert.throws(
         () => loadServiceConfig(writeConfig(dir, { ...base, mode: 'other' }, 'mode.json')),

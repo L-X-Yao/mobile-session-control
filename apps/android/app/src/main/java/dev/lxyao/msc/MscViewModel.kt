@@ -57,6 +57,9 @@ class MscViewModel(application: Application) : AndroidViewModel(application) {
     fun setBaseUrl(value: String) = _state.update { it.copy(baseUrl = value) }
     fun setCode(value: String) = _state.update { it.copy(code = value) }
     fun setInput(value: String) = _state.update { it.copy(input = value) }
+    fun appendInput(value: String) = _state.update {
+        it.copy(input = if (it.input.isBlank()) value else "${it.input} $value")
+    }
     fun clearError() = _state.update { it.copy(error = null) }
 
     fun pair() {

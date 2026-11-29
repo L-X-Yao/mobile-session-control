@@ -231,6 +231,120 @@ test('relay registers a push endpoint and sends a minimal approval payload', asy
     assert.doesNotMatch(received[0].body, /secret detail/);
 });
 
+test('per-task push rate limits suppress extra approvals but not other tasks', async (t) => {
+    process.env.MSC_PUSH_TEST_LOOPBACK = '1';
+    t.after(() => { delete process.env.MSC_PUSH_TEST_LOOPBACK; });
+    const received = [];
+    const server = http.createServer((request, response) => {
+        request.resume();
+        request.on('end', () => {
+            received.push(request.url);
+            response.writeHead(204);
+            response.end();
+        });
+    });
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    t.after(() => new Promise((resolve) => server.close(resolve)));
+    const relay = await createRelay({
+        port: 0, providers: PROVIDERS, pushPerTaskIntervalMs: 60_000,
+    });
+    t.after(() => relay.close());
+    const pairToken = await pair(relay);
+    const first = await createSession(relay, pairToken);
+    const second = await createSession(relay, pairToken);
+    await call(`${relay.url}/v1/push/register`, {
+        token: pairToken,
+        method: 'POST',
+        body: { endpoint: `http://127.0.0.1:${server.address().port}/push` },
+    });
+    const approval = (session, requestId) => call(
+        `${relay.url}/v1/sessions/${session.sessionId}/events`,
+        {
+            token: session.workerToken,
+            method: 'POST',
+            body: { type: 'permission-request', requestId, tool: 'Write' },
+        },
+    );
+    assert.equal((await approval(first, 'rate_1')).status, 201);
+    const deadline = Date.now() + 2000;
+    while (received.length < 1 && Date.now() < deadline) {
+        await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    assert.equal(received.length, 1);
+    await call(`${relay.url}/v1/sessions/${first.sessionId}/events`, {
+        token: first.workerToken,
+        method: 'POST',
+        body: { type: 'turn-end', status: 'completed', eventId: 'rate-end-1' },
+    });
+    assert.equal((await approval(first, 'rate_2')).status, 201);
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    assert.equal(received.length, 1);
+    assert.equal((await approval(second, 'rate_3')).status, 201);
+    const secondDeadline = Date.now() + 2000;
+    while (received.length < 2 && Date.now() < secondDeadline) {
+        await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    assert.equal(received.length, 2);
+});
+
+test('quiet hours suppress pushes while the inbox card remains', async (t) => {
+    process.env.MSC_PUSH_TEST_LOOPBACK = '1';
+    t.after(() => { delete process.env.MSC_PUSH_TEST_LOOPBACK; });
+    const received = [];
+    const server = http.createServer((request, response) => {
+        request.resume();
+        request.on('end', () => {
+            received.push(request.url);
+            response.writeHead(204);
+            response.end();
+        });
+    });
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    t.after(() => new Promise((resolve) => server.close(resolve)));
+    const hour = new Date().getHours();
+    const relay = await createRelay({
+        port: 0,
+        providers: PROVIDERS,
+        pushQuietHours: { startHour: hour, endHour: (hour + 1) % 24 },
+    });
+    t.after(() => relay.close());
+    const pairToken = await pair(relay);
+    const session = await createSession(relay, pairToken);
+    const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'msc-quiet-push-'));
+    t.after(() => fs.rmSync(cwd, { recursive: true, force: true }));
+    const hookToken = 'e'.repeat(64);
+    relay.registerManagedTask({
+        sessionId: session.sessionId,
+        taskId: `tsk_${'e'.repeat(32)}`,
+        hookToken,
+        cwd,
+    });
+    await call(`${relay.url}/v1/push/register`, {
+        token: pairToken,
+        method: 'POST',
+        body: { endpoint: `http://127.0.0.1:${server.address().port}/push` },
+    });
+    const event = await call(`${relay.url}/v1/hooks/requests`, {
+        token: hookToken,
+        method: 'POST',
+        body: {
+            sessionId: session.sessionId,
+            nativeSessionId: 'native-quiet',
+            toolUseId: 'toolu_quiet',
+            tool: 'Write',
+            action: { file_path: path.join(cwd, 'quiet.txt') },
+            nonce: 'q'.repeat(16),
+        },
+    });
+    assert.equal(event.status, 201);
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    assert.equal(received.length, 0);
+    const inbox = await call(`${relay.url}/v1/inbox`, { token: pairToken });
+    assert.equal(inbox.body.items.some(
+        (item) => item.requestId === event.body.requestId,
+    ), true);
+});
+
 test('relay state persists across a restart', async (t) => {
     const dir = stateDir();
     t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
