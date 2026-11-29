@@ -31,9 +31,10 @@ The script writes mode 0600, refuses to overwrite without `--force`, requires
 absolute paths, and excludes `runs/`. It is safe while the service runs:
 `state.json` is replaced with an atomic rename, and `events.jsonl` only
 appends. A line being appended during the copy may be truncated, which does not
-affect state recovery. The archive is written to a unique sibling, verified
-with `tar -tzf`, then atomically renamed; a failed or interrupted run keeps the
-previous archive intact and removes the temporary file.
+affect state recovery. The archive is written to a unique sibling created
+mode 0600, verified with `tar -tzf`, then atomically renamed; a handled failure
+keeps the previous archive and removes the temporary. A hard kill or power loss
+can leave a 0600 temporary sibling, but the previous archive is never touched.
 
 Run a restore drill after each backup or deployment change:
 

@@ -25,16 +25,26 @@ test('a failed backup keeps the previous archive intact', (t) => {
     const bin = path.join(dir, 'bin');
     fs.mkdirSync(bin, { mode: 0o700 });
     const fakeTar = path.join(bin, 'tar');
-    fs.writeFileSync(fakeTar, '#!/bin/sh\nprintf partial > "$2"\nexit 1\n', { mode: 0o700 });
+    fs.writeFileSync(
+        fakeTar,
+        '#!/bin/sh\nstat -c %a "$2" > "$MODE_FILE"\nprintf partial > "$2"\nexit 1\n',
+        { mode: 0o700 },
+    );
     fs.chmodSync(fakeTar, 0o700);
+    const modeFile = path.join(dir, 'mode.txt');
     const result = spawnSync(process.execPath, [
         SCRIPT, '--state-dir', state, '--out', out, '--force',
     ], {
         encoding: 'utf8',
-        env: { ...process.env, PATH: `${bin}:${process.env.PATH || ''}` },
+        env: {
+            ...process.env,
+            PATH: `${bin}:${process.env.PATH || ''}`,
+            MODE_FILE: modeFile,
+        },
     });
     assert.notEqual(result.status, 0);
     assert.equal(fs.readFileSync(out, 'utf8'), 'OLD-ARCHIVE');
+    assert.equal(fs.readFileSync(modeFile, 'utf8').trim(), '600');
     assert.equal(fs.readdirSync(dir).some((name) => name.includes('.tmp-')), false);
 });
 

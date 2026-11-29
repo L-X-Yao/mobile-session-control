@@ -61,6 +61,14 @@ function failBackup(message) {
     process.stderr.write(`${message}\n`);
     process.exit(1);
 }
+try {
+    // Create the archive inode as owner-only before tar opens it. A SIGKILL
+    // can then leave a 0600 temporary file, never a 0644 one.
+    fs.writeFileSync(temp, '', { mode: 0o600, flag: 'wx' });
+    fs.chmodSync(temp, 0o600);
+} catch (error) {
+    failBackup(`temp create failed: ${error.message}`);
+}
 const tar = spawnSync('tar', ['-czf', temp, '--exclude=./runs', '-C', stateDir, '.'], {
     encoding: 'utf8',
 });
