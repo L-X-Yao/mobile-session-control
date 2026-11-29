@@ -61,6 +61,8 @@ listener or a cloud dependency.
 | Delegation lowers risk | Parent may only allow/deny/answer medium and question requests; high/trust/ambiguous go to the phone or computer without a parent allow |
 | Group child escapes its root | Canonical realpath containment revalidated at registration and every child hook request; a change fails the hook closed |
 | Parent wake drives a decision | Wake carries only the request ID; the parent group inbox is authoritative and the relay revalidates every decision |
+| Parent control shell substitution | The exact argv parser rejects chaining, globs and `$`/backticks/backslash inside double quotes; only single-quoted literal arguments pass |
+| Nested or cross-group binding | Relay rejects another group's parent as a child, a second group for a child, and a parent root mismatch at registration and every child hook |
 
 ## Threats and controls
 
@@ -97,6 +99,9 @@ listener or a cloud dependency.
 - Group pause/resume/close/rotate are local file changes and reach the relay on
   the next registry scan (2 seconds). The relay has no separate group-state
   push path.
+- After the parent session closes, the group stays registered but its token
+  cannot read, decide or stop; it is inert until the computer closes or rotates
+  the group. The registry can still sync that local close/rotation.
 - A managed child runs with the same OS UID and is not sandboxed from the task
   tree. If it discovers `$XDG_STATE_HOME/msc`, it can read a parent group file
   or a hook token; such tool input is classified trust-boundary and needs the

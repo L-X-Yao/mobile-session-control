@@ -18,9 +18,19 @@ Status: implemented offline. This note records what shipped for the frozen
   parent root and every child cwd again.
 - Group state changes are local computer actions. They reach the relay on the
   next registry scan (2 seconds): `pause`, `resume`, `close`.
-- `msc group rotate <groupId>` is the local restart rotation primitive. It
-  replaces the token and increments the revision; the old token then returns
-  `group_auth_failed`.
+- `msc group rotate <groupId>` is the local rotation primitive. The registry
+  also rotates automatically when it observes a new native short ID for the
+  same parent task root. Either path replaces the token and increments the
+  revision; the old token then returns `group_auth_failed`.
+- `add-child` refuses a task with a live native session (`shortId` present and
+  state not stopped/completed/failed): a running Claude may keep its old
+  960-second hook settings, so the 990-second group TTL cannot be guaranteed.
+  Restart the child, then add it.
+- When the parent session is closed or stopped, group-token APIs return
+  `parent_unavailable`; the old token cannot read the inbox, decide or stop a
+  child. Manager registration still accepts pause/close/rotate updates from the
+  registry, so the computer can close or rotate the group after the parent
+  session ends.
 
 ## Relay endpoints
 
@@ -58,15 +68,36 @@ settings until restart.
   AskUserQuestion, go to the parent first.
 - High, trust-boundary and ambiguous child actions go directly to the phone or
   computer as a user card; the parent cannot allow them.
+- A child tool input containing a command-shaped `msc` reference
+  (`msc group`, `msc start`, `msc decide`, ...), a task-root path, `hook.token`,
+  a relay hook URL, `groupToken` or `relaySessionId` is trust-boundary. Plain
+  prose that merely mentions the word `msc` stays data; writing text is not a
+  control path.
 - A parent decision uses the child nonce/fingerprint; wrong bindings change
   nothing. A parent timeout or unavailable parent creates exactly one user
   card. User timeout expires the card, never allows, and the registry stops the
   child's current native turn with `reasonCode=user_timeout`.
+- The user window starts at escalation. A direct user card (high risk, parent
+  unavailable, burst) starts its 900-second window at creation; an early parent
+  escalation gets its 900 seconds from the escalation. The total TTL still
+  caps both.
+- Handoff is available only for phone-visible cards; a phone handoff cannot
+  take a parent-pending request. A parent decision requires the request to
+  remain parent-pinned.
+- Group command status is `accepted` until the child hook consumes it
+  (`consumed`), and becomes `executed` only when the child emits its next
+  transcript event; a denial follows the same evidence rule.
+- A grouped child message is limited to 2000 characters.
 - A group burst (20 requests/10 minutes) freezes new requests to computer-only.
   Existing cards keep their authority; only ten quiet minutes or a local
   computer decision clear the freeze.
 - Group close revokes pending group cards; children keep running and revert to
   the P0 phone/computer path.
+- Parent and child root realpaths are revalidated at registration and at every
+  child hook request; a symlink/root change fails the hook closed. The relay
+  also rejects nested groups (a child that is another group's parent).
+- A user-timeout stop signal is persisted with relay state, so a restart before
+  the registry collects it does not lose the child stop.
 
 ## Local CLI
 

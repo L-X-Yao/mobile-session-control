@@ -117,7 +117,15 @@ function realPath(target) {
 }
 
 export function pathInsideRoot(root, candidate) {
-    const relative = path.relative(realPath(root), realPath(candidate));
+    let realRoot;
+    let realCandidate;
+    try {
+        realRoot = fs.realpathSync(root);
+        realCandidate = fs.realpathSync(candidate);
+    } catch {
+        return false;
+    }
+    const relative = path.relative(realRoot, realCandidate);
     return relative === '' || (!relative.startsWith('..') && !path.isAbsolute(relative));
 }
 
@@ -425,6 +433,13 @@ export function addGroupChild(stateHome, { parent, child, now = new Date() }) {
     const childItem = findTaskRef(stateHome, child);
     const childTask = childItem.task;
     if (childTask.taskId === group.parentTaskId) fail('MSC_GROUP_SELF_CHILD');
+    if (childTask.native?.shortId
+        && !['stopped', 'completed', 'failed'].includes(childTask.state)) {
+        // A live native session may keep its 960-second settings in memory.
+        // Refuse the group binding rather than run a 990-second TTL against a
+        // 960-second hook.
+        fail('MSC_GROUP_CHILD_RUNNING_RESTART');
+    }
     if (group.children.includes(childTask.taskId)) fail('MSC_GROUP_CHILD_EXISTS');
     if (childTask.group) fail('MSC_GROUP_CHILD_BOUND');
     const other = listGroups(stateHome).find(

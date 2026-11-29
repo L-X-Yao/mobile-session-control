@@ -437,16 +437,33 @@ export async function createRelay({
     if (state?.groups) groupStore.load(state.groups);
     let groupTimer = null;
     const groupUserTimeouts = [];
+    for (const entry of Array.isArray(state?.groupUserTimeouts)
+        ? state.groupUserTimeouts : []) {
+        if (entry && typeof entry.sessionId === 'string'
+            && typeof entry.taskId === 'string' && typeof entry.requestId === 'string') {
+            groupUserTimeouts.push({
+                sessionId: entry.sessionId,
+                taskId: entry.taskId,
+                requestId: entry.requestId,
+            });
+        }
+    }
+    const pendingGroupExecutions = new Map();
     hookStore.setGroupHooks({
         groupForSession: (sessionId) => {
             const group = groupStore.findByChildSession(sessionId);
             if (!group) return null;
             const child = sessions.get(sessionId);
             const parent = sessions.get(group.parentSessionId);
+            const parentReal = parent && typeof parent.managedCwd === 'string'
+                ? groupReal(parent.managedCwd) : null;
+            const rootReal = groupReal(group.projectRoot);
+            const parentRootOk = Boolean(parentReal && rootReal && parentReal === rootReal);
             const invalid = !child || child.kind !== 'managed' || child.closedAt
                 || typeof child.managedCwd !== 'string'
                 || !groupPathInside(group.projectRoot, child.managedCwd)
-                || !parent || parent.kind !== 'managed' || parent.closedAt;
+                || !parent || parent.kind !== 'managed'
+                || !parentRootOk;
             const parentAvailable = Boolean(parent && !parent.closedAt
                 && parent.managedState !== 'stopped' && parent.managedState !== 'failed');
             return {
@@ -576,6 +593,7 @@ export async function createRelay({
             sessions: [...sessions.values()].map(serializeSession),
             hooks: hookStore.serialize(),
             groups: groupStore.serialize(),
+            groupUserTimeouts: groupUserTimeouts.map((entry) => ({ ...entry })),
         };
         const serialized = stateKey ? encryptState(data, stateKey) : data;
         fs.mkdirSync(path.dirname(stateFile), { recursive: true, mode: 0o700 });
@@ -959,7 +977,9 @@ export async function createRelay({
                         return;
                     }
                     const request = hookStore.createRequest({ token: hookToken, ...body });
-                    appendManagedApproval(request);
+                    appendManagedApproval(request, {
+                        silent: request.status === 'pending_parent',
+                    });
                     sendJson(res, 201, request);
                 } catch (error) {
                     sendHookFailure(res, error);
@@ -986,7 +1006,15 @@ export async function createRelay({
                     );
                     if (result.status === 'consumed' && request.groupId
                         && request.decidedCommandId) {
-                        groupStore.markCommandExecuted(request.groupId, request.decidedCommandId);
+                        groupStore.setCommandStatus(
+                            request.groupId, request.decidedCommandId, 'consumed',
+                        );
+                        const queued = pendingGroupExecutions.get(request.sessionId) || [];
+                        queued.push({
+                            groupId: request.groupId,
+                            commandId: request.decidedCommandId,
+                        });
+                        pendingGroupExecutions.set(request.sessionId, queued.slice(-50));
                     }
                     const session = sessions.get(request.sessionId);
                     if (session?.kind === 'managed') {
@@ -1065,12 +1093,20 @@ export async function createRelay({
                     sendGroupFailure(res, groupError('group_closed', 409));
                     return;
                 }
+                if (groupParentUnavailable(group)) {
+                    sendGroupFailure(res, groupError('parent_unavailable', 409));
+                    return;
+                }
                 sendJson(res, 200, groupSummary(group));
                 return;
             }
             if (parts.length === 4 && parts[3] === 'inbox' && req.method === 'GET') {
                 if (group.state === 'closed') {
                     sendGroupFailure(res, groupError('group_closed', 409));
+                    return;
+                }
+                if (groupParentUnavailable(group)) {
+                    sendGroupFailure(res, groupError('parent_unavailable', 409));
                     return;
                 }
                 const requests = hookStore
@@ -1125,10 +1161,14 @@ export async function createRelay({
                 const existing = groupStore.command(group.groupId, body.commandId);
                 if (existing) {
                     if (existing.hash === commandHash) {
-                        sendJson(res, 200, {
-                            ...(existing.result || {}),
-                            duplicate: true,
-                        });
+                        const result = existing.result && typeof existing.result === 'object'
+                            && !Array.isArray(existing.result)
+                            ? existing.result : { error: existing.result || 'failed' };
+                        sendJson(
+                            res,
+                            existing.status === 'failed' ? 409 : 200,
+                            { ...result, duplicate: true },
+                        );
                     } else {
                         sendGroupFailure(res, groupError('command_id_conflict', 409));
                     }
@@ -1140,6 +1180,10 @@ export async function createRelay({
                 }
                 if (group.state === 'paused') {
                     sendGroupFailure(res, groupError('group_paused', 409));
+                    return;
+                }
+                if (groupParentUnavailable(group)) {
+                    sendGroupFailure(res, groupError('parent_unavailable', 409));
                     return;
                 }
                 if (body.expectedRevision !== group.revision) {
@@ -1225,6 +1269,10 @@ export async function createRelay({
                     sendGroupFailure(res, groupError('group_closed', 409));
                     return;
                 }
+                if (groupParentUnavailable(group)) {
+                    sendGroupFailure(res, groupError('parent_unavailable', 409));
+                    return;
+                }
                 const child = group.children.find((entryChild) => entryChild.taskId === parts[4]);
                 if (!child) {
                     sendGroupFailure(res, groupError('group_child_mismatch', 404));
@@ -1239,9 +1287,11 @@ export async function createRelay({
                     const existing = groupStore.command(group.groupId, body.commandId);
                     if (existing) {
                         if (existing.hash === commandHash) {
-                            sendJson(res, 200, {
-                                ...(existing.result || {}), duplicate: true,
-                            });
+                            const result = existing.result && typeof existing.result === 'object'
+                                && !Array.isArray(existing.result)
+                                ? existing.result : { error: existing.result || 'failed' };
+                            sendJson(res, existing.status === 'failed' ? 409 : 200,
+                                { ...result, duplicate: true });
                         } else {
                             sendGroupFailure(res, groupError('command_id_conflict', 409));
                         }
@@ -1783,8 +1833,15 @@ export async function createRelay({
                 }
                 const pendingQuestion = session.events.find((event) => event.type === 'question-request'
                     && event.requestId === body.requestId);
-                if (!pendingQuestion
-                    || !answersMatchQuestions(body.answers, pendingQuestion.questions)) {
+                let questions = pendingQuestion?.questions ?? null;
+                if (!questions) {
+                    try {
+                        questions = hookStore.getRequest(body.requestId).questions;
+                    } catch {
+                        questions = null;
+                    }
+                }
+                if (!questions || !answersMatchQuestions(body.answers, questions)) {
                     sendJson(res, 400, { error: 'invalid_command_answers' });
                     return;
                 }
@@ -1914,8 +1971,10 @@ export async function createRelay({
                 sendJson(res, 409, { error: 'control_revision_stale' });
                 return;
             }
+            const maxContent = session.kind === 'managed'
+                && groupStore.findByChildSession(session.id) ? 2000 : 10000;
             if (typeof body.content !== 'string' || body.content.length === 0
-                || body.content.length > 10000) {
+                || body.content.length > maxContent) {
                 sendJson(res, 400, { error: 'invalid_message_content' });
                 return;
             }
@@ -2089,9 +2148,18 @@ export async function createRelay({
         return Object.assign(new Error(code), { code, status });
     }
 
+    function groupReal(target) {
+        try {
+            return fs.realpathSync(target);
+        } catch {
+            return null;
+        }
+    }
+
     function groupPathInside(root, candidate) {
-        const realRoot = realPath(root);
-        const realCandidate = realPath(candidate);
+        const realRoot = groupReal(root);
+        const realCandidate = groupReal(candidate);
+        if (!realRoot || !realCandidate) return false;
         const relative = path.relative(realRoot, realCandidate);
         return relative === '' || (!relative.startsWith('..') && !path.isAbsolute(relative));
     }
@@ -2145,6 +2213,12 @@ export async function createRelay({
         }
     }
 
+    function groupParentUnavailable(group) {
+        const parent = sessions.get(group.parentSessionId);
+        return Boolean(!parent || parent.closedAt
+            || parent.managedState === 'stopped' || parent.managedState === 'failed');
+    }
+
     function registerGroup(payload) {
         if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
             throw groupError('invalid_group_registration');
@@ -2175,16 +2249,46 @@ export async function createRelay({
         } catch {
             throw groupError('invalid_group_timing');
         }
-        const parent = sessions.get(parentSessionId);
-        if (!parent || parent.kind !== 'managed' || parent.closedAt
-            || parent.taskId !== parentTaskId
-            || typeof parent.managedCwd !== 'string') {
-            throw groupError('group_parent_invalid');
+        const existing = groupStore.get(groupId);
+        if (existing && (existing.parentTaskId !== parentTaskId
+            || existing.parentSessionId !== parentSessionId)) {
+            throw groupError('group_parent_mismatch');
         }
-        if (realPath(parent.managedCwd) !== realPath(projectRoot)) {
+        // State/token sync must survive parent or child closure. A matching
+        // existing group may be updated by the registry even when a session has
+        // closed (or was evicted); new groups and new children still require a
+        // live managed session.
+        const parent = sessions.get(parentSessionId);
+        if (!existing) {
+            if (!parent || parent.kind !== 'managed' || parent.closedAt
+                || parent.taskId !== parentTaskId
+                || typeof parent.managedCwd !== 'string') {
+                throw groupError('group_parent_invalid');
+            }
+            const parentReal = groupReal(parent.managedCwd);
+            const rootReal = groupReal(projectRoot);
+            if (!parentReal || !rootReal || parentReal !== rootReal) {
+                throw groupError('group_root_mismatch');
+            }
+        } else if (parent) {
+            if (parent.kind !== 'managed' || parent.taskId !== parentTaskId
+                || typeof parent.managedCwd !== 'string') {
+                throw groupError('group_parent_invalid');
+            }
+            if (!parent.closedAt) {
+                const parentReal = groupReal(parent.managedCwd);
+                const rootReal = groupReal(projectRoot);
+                if (!parentReal || !rootReal || parentReal !== rootReal) {
+                    throw groupError('group_root_mismatch');
+                }
+            }
+        } else if (existing.projectRoot !== projectRoot) {
             throw groupError('group_root_mismatch');
         }
         if (children.length > 64) throw groupError('group_children_invalid');
+        const parentAsChild = groupStore.list().find((group) => group.groupId !== groupId
+            && group.children.some((entryChild) => entryChild.taskId === parentTaskId));
+        if (parentAsChild) throw groupError('group_parent_mismatch');
         const normalizedChildren = [];
         const seen = new Set();
         for (const child of children) {
@@ -2197,12 +2301,24 @@ export async function createRelay({
                 throw groupError('group_children_invalid');
             }
             const childSession = sessions.get(child.sessionId);
-            if (!childSession || childSession.kind !== 'managed' || childSession.closedAt
-                || childSession.taskId !== child.taskId) {
-                throw groupError('group_child_mismatch');
-            }
-            if (!groupPathInside(projectRoot, childSession.managedCwd)) {
-                throw groupError('group_child_outside_root');
+            const existingChild = existing?.children.some((entryChild) => (
+                entryChild.taskId === child.taskId
+                && entryChild.sessionId === child.sessionId
+            )) === true;
+            if (!childSession) {
+                if (!existingChild) throw groupError('group_child_mismatch');
+            } else {
+                if (childSession.kind !== 'managed' || childSession.taskId !== child.taskId
+                    || typeof childSession.managedCwd !== 'string') {
+                    throw groupError('group_child_mismatch');
+                }
+                if (childSession.closedAt && !existingChild) {
+                    throw groupError('group_child_mismatch');
+                }
+                if (!groupPathInside(projectRoot, childSession.managedCwd)
+                    && !childSession.closedAt) {
+                    throw groupError('group_child_outside_root');
+                }
             }
             const owner = groupStore.findByChildSession(child.sessionId);
             if (owner && owner.groupId !== groupId) throw groupError('group_child_mismatch');
@@ -2210,13 +2326,12 @@ export async function createRelay({
             if (ownerByTask && ownerByTask.groupId !== groupId) {
                 throw groupError('group_child_mismatch');
             }
+            const childAsParent = groupStore.list().find((group) => (
+                group.groupId !== groupId && group.parentTaskId === child.taskId
+            ));
+            if (childAsParent) throw groupError('group_child_mismatch');
             seen.add(child.taskId);
             normalizedChildren.push({ taskId: child.taskId, sessionId: child.sessionId });
-        }
-        const existing = groupStore.get(groupId);
-        if (existing && (existing.parentTaskId !== parentTaskId
-            || existing.parentSessionId !== parentSessionId)) {
-            throw groupError('group_parent_mismatch');
         }
         const tokenOwner = [...groupStore.groups.values()]
             .find((group) => group.tokenHash === tokenHash && group.groupId !== groupId);
@@ -2311,12 +2426,13 @@ export async function createRelay({
                     risk: request.risk,
                     trigger: request.trigger,
                 });
-                notifyPush({
-                    type: 'approval',
-                    kind: request.kind === 'question' ? 'question' : 'permission',
-                    sessionId: request.sessionId,
-                    requestId: request.requestId,
-                });
+                if (request.trigger === 'group_burst' && request.burstStarted) {
+                    notifyPush({
+                        type: 'group-burst',
+                        groupId: group.groupId,
+                        until: groupStore.burstState(group.groupId).until,
+                    });
+                }
             }
             schedulePersist();
             return;
@@ -2363,12 +2479,7 @@ export async function createRelay({
                 trigger: event.trigger,
                 latencyMs,
             });
-            notifyPush({
-                type: 'approval',
-                kind: request.kind === 'question' ? 'question' : 'permission',
-                sessionId: request.sessionId,
-                requestId: request.requestId,
-            });
+            appendGroupUserCard(request);
             schedulePersist();
             return;
         }
@@ -2762,18 +2873,13 @@ export async function createRelay({
         return event;
     }
 
-    function appendManagedApproval(request) {
-        const session = sessions.get(request.sessionId);
-        if (!session) throw Object.assign(new Error('session_not_found'), { code: 'session_not_found' });
-        if (session.closedAt) throw Object.assign(new Error('session_closed'), { code: 'session_closed' });
-        const seq = session.nextEventSeq;
-        session.nextEventSeq += 1;
+    function buildApprovalEvent(request, session, seq) {
         const question = request.kind === 'question';
         const paths = [];
         for (const key of ['file_path', 'path', 'notebook_path']) {
             if (typeof request.action?.[key] === 'string') paths.push(request.action[key]);
         }
-        const event = {
+        return {
             seq,
             at: new Date().toISOString(),
             type: question ? 'question-request' : 'permission-request',
@@ -2803,19 +2909,57 @@ export async function createRelay({
             diffSummary: request.tool === 'Bash' ? null : `${request.tool} ${paths[0] || ''}`.trim(),
             tests: [],
         };
-        session.events.push(event);
+    }
+
+    function appendManagedApproval(request, { silent = false } = {}) {
+        const session = sessions.get(request.sessionId);
+        if (!session) throw Object.assign(new Error('session_not_found'), { code: 'session_not_found' });
+        if (session.closedAt) throw Object.assign(new Error('session_closed'), { code: 'session_closed' });
+        const question = request.kind === 'question';
+        let seq = null;
+        if (!silent) {
+            seq = session.nextEventSeq;
+            session.nextEventSeq += 1;
+            session.events.push(buildApprovalEvent(request, session, seq));
+        }
         session.pendingPermission = request.requestId;
         session.pendingKind = question ? 'question' : 'permission';
         session.seenPermissions.add(request.requestId);
         session.managedState = question ? 'waiting_input' : 'waiting_approval';
         session.managedUpdatedAt = new Date().toISOString();
         appendRequestStatus(request, 'issued', 'system');
-        notifyPush({
-            type: 'approval',
-            kind: question ? 'question' : 'permission',
-            sessionId: session.id,
-            requestId: request.requestId,
-        });
+        if (!silent && request.trigger !== 'group_burst') {
+            notifyPush({
+                type: 'approval',
+                kind: question ? 'question' : 'permission',
+                sessionId: session.id,
+                requestId: request.requestId,
+            });
+        }
+        schedulePersist();
+        return seq;
+    }
+
+    // A pending-parent card is silent on the phone. It is appended only when
+    // the parent escalates, times out or is unavailable, so the chat card and
+    // the inbox card carry the same actionable allowedActions.
+    function appendGroupUserCard(request) {
+        const session = sessions.get(request.sessionId);
+        if (!session || session.closedAt) return null;
+        const seq = session.nextEventSeq;
+        session.nextEventSeq += 1;
+        session.events.push(buildApprovalEvent(request, session, seq));
+        session.managedState = request.kind === 'question'
+            ? 'waiting_input' : 'waiting_approval';
+        session.managedUpdatedAt = new Date().toISOString();
+        if (request.trigger !== 'group_burst') {
+            notifyPush({
+                type: 'approval',
+                kind: request.kind === 'question' ? 'question' : 'permission',
+                sessionId: session.id,
+                requestId: request.requestId,
+            });
+        }
         schedulePersist();
         return seq;
     }
@@ -2849,6 +2993,16 @@ export async function createRelay({
         session.events.push(event);
         if (maxEventsPerSession > 0 && session.events.length > maxEventsPerSession) {
             session.events.splice(0, session.events.length - maxEventsPerSession);
+        }
+        // A consumed allow/answer command becomes executed only after the child
+        // produces its next transcript event; a consumed deny is executed at
+        // consumption.
+        const queued = pendingGroupExecutions.get(sessionId);
+        if (queued && (body.type === 'assistant-message' || body.type === 'turn-end')) {
+            for (const entry of queued) {
+                groupStore.setCommandStatus(entry.groupId, entry.commandId, 'executed');
+            }
+            pendingGroupExecutions.delete(sessionId);
         }
         schedulePersist();
         return { seq: event.seq };
@@ -2997,7 +3151,11 @@ export async function createRelay({
         groupStore,
         registerManagedTask,
         registerGroup,
-        takeGroupUserTimeouts: () => groupUserTimeouts.splice(0),
+        takeGroupUserTimeouts: () => {
+            const taken = groupUserTimeouts.splice(0);
+            if (taken.length > 0) persist();
+            return taken;
+        },
         setManagedState,
         appendManagedEvent,
         readManagedInput,

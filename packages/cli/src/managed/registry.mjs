@@ -4,7 +4,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import {
-    listTaskRoots, readGroupForTask, setRelayBinding, writeTask,
+    listTaskRoots, readGroupForTask, rotateGroupToken, setRelayBinding, writeTask,
 } from './task-root.mjs';
 import { listBackgroundAgents, selectAgent, stopManagedTask } from './native-bg.mjs';
 
@@ -127,10 +127,24 @@ export class ManagedRegistry {
         const agent = selectAgent(agents, {
             shortId: task.native?.shortId || undefined,
             name: task.name,
-        });
+        }) || (task.native?.shortId && task.group?.role === 'parent'
+            ? selectAgent(agents, { name: task.name })
+            : null);
         const next = { ...task, native: { ...(task.native || {}) } };
         let changed = false;
         if (agent) {
+            if (task.native?.shortId && task.native.shortId !== agent.id
+                && task.group?.role === 'parent') {
+                // The parent native session restarted under the same task
+                // root: rotate the group token before the registry syncs the
+                // group again. The old token then returns 401.
+                try {
+                    rotateGroupToken(this.stateHome, task.group.groupId, { now: this.now() });
+                    this.onLog(`managed group ${task.group.groupId} token rotated after parent restart`);
+                } catch (error) {
+                    this.onLog(`managed group rotate failed: ${error.code || error.message}`);
+                }
+            }
             const nextNative = {
                 shortId: agent.id,
                 sessionId: agent.sessionId || next.native.sessionId || null,

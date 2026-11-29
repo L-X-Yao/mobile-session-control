@@ -228,12 +228,14 @@ export class GroupStore {
         }
         burst.count += 1;
         burst.lastRequestAt = at;
+        const wasFrozen = at < burst.frozenUntil;
         // Every new request while over the limit restarts the quiet window.
         if (burst.count > this.burstLimit) {
             burst.frozenUntil = at + this.quietMs;
         }
         return {
             frozen: at < burst.frozenUntil,
+            started: !wasFrozen && at < burst.frozenUntil,
             until: burst.frozenUntil ? new Date(burst.frozenUntil).toISOString() : null,
         };
     }
@@ -338,7 +340,10 @@ export class GroupStore {
         const entry = group.commands.get(commandId);
         if (!entry) return null;
         entry.status = status;
-        if (result !== null) entry.result = result;
+        if (result !== null) {
+            entry.result = result && typeof result === 'object' && !Array.isArray(result)
+                ? result : { error: String(result) };
+        }
         entry.updatedAt = new Date(this.now()).toISOString();
         return entry;
     }
@@ -429,6 +434,26 @@ export class GroupStore {
                 || !Array.isArray(raw.commands)) {
                 fail('GROUP_STATE_INVALID');
             }
+            const childIds = new Set();
+            for (const child of raw.children) {
+                if (!child || typeof child !== 'object'
+                    || typeof child.taskId !== 'string' || !TASK_ID_RE.test(child.taskId)
+                    || typeof child.sessionId !== 'string' || child.sessionId.length === 0
+                    || childIds.has(child.taskId)) {
+                    fail('GROUP_STATE_INVALID');
+                }
+                childIds.add(child.taskId);
+            }
+            if (!Number.isSafeInteger(raw.burst.count) || raw.burst.count < 0
+                || !Number.isSafeInteger(raw.burst.windowStart)
+                || !Number.isSafeInteger(raw.burst.lastRequestAt)
+                || !Number.isSafeInteger(raw.burst.frozenUntil)) {
+                fail('GROUP_STATE_INVALID');
+            }
+            if (raw.audit.some((entry) => !entry || typeof entry !== 'object'
+                || typeof entry.type !== 'string')) {
+                fail('GROUP_STATE_INVALID');
+            }
             const timing = validTiming(raw.timing);
             if (!timing) fail('GROUP_STATE_INVALID');
             const group = {
@@ -453,7 +478,11 @@ export class GroupStore {
             if (byTokenHash.has(group.tokenHash)) fail('GROUP_STATE_INVALID');
             for (const command of raw.commands) {
                 if (!command || typeof command.commandId !== 'string'
-                    || typeof command.hash !== 'string') {
+                    || !command.commandId || typeof command.hash !== 'string'
+                    || typeof command.status !== 'string'
+                    || (command.result !== null
+                        && (typeof command.result !== 'object'
+                            || Array.isArray(command.result)))) {
                     fail('GROUP_STATE_INVALID');
                 }
                 group.commands.set(command.commandId, { ...command });

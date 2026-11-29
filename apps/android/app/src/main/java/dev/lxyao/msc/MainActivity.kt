@@ -519,8 +519,11 @@ private fun ApprovalCard(event: MscEvent, state: UiState, model: MscViewModel) {
     val hasActions = event.allowedActions.isNotEmpty()
     val local = state.active?.localPresent == true
     val phonePinned = event.pinnedOwner == "phone"
-    val canAllow = !decided && (!hasActions || "allow_once" in event.allowedActions)
-    val canDeny = !decided && (!hasActions || "deny" in event.allowedActions)
+    val waitingForParent = event.pinnedOwner == "parent"
+    val canAllow = !decided && !waitingForParent
+        && (!hasActions || "allow_once" in event.allowedActions)
+    val canDeny = !decided && !waitingForParent
+        && (!hasActions || "deny" in event.allowedActions)
     Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
         Column(modifier = Modifier.padding(14.dp)) {
             Text("需要审批：${event.tool ?: "unknown"}", fontWeight = FontWeight.SemiBold)
@@ -531,7 +534,9 @@ private fun ApprovalCard(event: MscEvent, state: UiState, model: MscViewModel) {
             event.pinnedOwner?.let {
                 Text("决策方：$it", style = MaterialTheme.typography.bodySmall)
             }
-            if (local && !phonePinned) {
+            if (waitingForParent) {
+                Text("等待父会话处理", style = MaterialTheme.typography.bodySmall)
+            } else if (local && !phonePinned) {
                 Text("电脑接管中，手机只读", style = MaterialTheme.typography.bodySmall)
             } else if (local && phonePinned) {
                 Text("此卡在电脑接管前已发给手机，仍可处理", style = MaterialTheme.typography.bodySmall)
@@ -570,6 +575,9 @@ private fun ApprovalCard(event: MscEvent, state: UiState, model: MscViewModel) {
 private fun QuestionCard(event: MscEvent, state: UiState, model: MscViewModel) {
     val questions = event.questions ?: JSONArray()
     val decided = event.requestId?.let { it in state.decidedRequests } == true
+    val waitingForParent = event.pinnedOwner == "parent"
+    val canAnswer = !decided && !waitingForParent && event.pinnedOwner != "computer"
+        && (event.allowedActions.isEmpty() || "answer" in event.allowedActions)
     Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
         Column(modifier = Modifier.padding(14.dp)) {
             Text("需要回答", fontWeight = FontWeight.SemiBold)
@@ -587,14 +595,23 @@ private fun QuestionCard(event: MscEvent, state: UiState, model: MscViewModel) {
                     SelectedButton(
                         text = label,
                         selected = label in selected,
-                        enabled = !decided,
+                        enabled = canAnswer,
                         onClick = { model.toggleQuestionOption(text, label, multi) },
                     )
                 }
             }
             Spacer(Modifier.height(8.dp))
-            Button(onClick = { model.submitQuestion(event) }, enabled = !decided) {
-                Text(if (decided) "已提交" else "提交回答")
+            if (waitingForParent) {
+                Text("等待父会话处理", style = MaterialTheme.typography.bodySmall)
+            }
+            Button(onClick = { model.submitQuestion(event) }, enabled = canAnswer) {
+                Text(
+                    when {
+                        decided -> "已提交"
+                        waitingForParent -> "等待父会话"
+                        else -> "提交回答"
+                    },
+                )
             }
         }
     }

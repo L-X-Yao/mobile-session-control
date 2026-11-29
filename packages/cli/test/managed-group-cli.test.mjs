@@ -150,6 +150,72 @@ test('group create/add-child writes private records and raises the child hook wi
     assert.match(copied, /task\.hookTimeoutMs/);
 });
 
+test('add-child refuses a live child that would keep the old hook window', async (t) => {
+    const env = await setup(t);
+    const created = await runCli(
+        ['group', 'create', '--parent', env.parent.task.taskId], env.env, env.tmp,
+    );
+    assert.equal(created.status, 0, created.stderr);
+    const task = JSON.parse(fs.readFileSync(env.child.paths.taskFile, 'utf8'));
+    task.state = 'running';
+    task.native = { ...task.native, shortId: 'deadbeef' };
+    fs.writeFileSync(env.child.paths.taskFile, `${JSON.stringify(task, null, 2)}\n`, { mode: 0o600 });
+    const added = await runCli(
+        ['group', 'add-child', env.parent.task.taskId, env.child.task.taskId],
+        env.env, env.tmp,
+    );
+    assert.notEqual(added.status, 0);
+    assert.equal(added.stderr.trim(), 'MSC_GROUP_CHILD_RUNNING_RESTART');
+});
+
+test('registry rotates the group token when the parent native session changes', async (t) => {
+    const env = await setup(t);
+    const created = await runCli(
+        ['group', 'create', '--parent', env.parent.task.taskId], env.env, env.tmp,
+    );
+    assert.equal(created.status, 0, created.stderr);
+    const added = await runCli(
+        ['group', 'add-child', env.parent.task.taskId, env.child.task.taskId],
+        env.env, env.tmp,
+    );
+    assert.equal(added.status, 0, added.stderr);
+    const before = readGroupForTask(env.stateHome, env.parent.task.taskId);
+    const task = JSON.parse(fs.readFileSync(env.parent.paths.taskFile, 'utf8'));
+    task.state = 'running';
+    task.native = { ...task.native, shortId: 'deadbeef' };
+    fs.writeFileSync(env.parent.paths.taskFile, `${JSON.stringify(task, null, 2)}\n`, { mode: 0o600 });
+    const registry = new ManagedRegistry({
+        stateHome: env.stateHome,
+        relayUrl: env.relay.url,
+        managerToken: env.relay.managerToken,
+        claudePath: '/bin/true',
+        envForTask: () => ({}),
+        registerManagedTask: () => { throw new Error('already registered'); },
+        listAgents: () => [
+            {
+                kind: 'background', id: 'cafebabe', name: 'msc-ds',
+                status: 'busy', sessionId: 'native-parent-new',
+            },
+            {
+                kind: 'background', id: 'feedface', name: 'msc-kimi',
+                status: 'busy', sessionId: 'native-child',
+            },
+        ],
+        registerGroup: (payload) => env.relay.registerGroup(payload),
+        scanMs: 60_000,
+        onLog: () => {},
+    });
+    await registry.scan();
+    const after = readGroupForTask(env.stateHome, env.parent.task.taskId);
+    assert.notEqual(after.groupToken, before.groupToken);
+    assert.equal(after.revision, before.revision + 1);
+    const registered = env.relay.groupStore.get(after.groupId);
+    assert.equal(
+        registered.tokenHash,
+        crypto.createHash('sha256').update(after.groupToken).digest('hex'),
+    );
+});
+
 test('group rejects outside-root children, duplicate parents and invalid transitions', async (t) => {
     const env = await setup(t);
     const outside = path.join(env.tmp, 'outside');

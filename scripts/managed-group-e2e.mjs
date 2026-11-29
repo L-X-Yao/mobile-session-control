@@ -276,6 +276,9 @@ async function main() {
             return (events.body?.events || []).find((event) => event.type === 'turn-end'
                 && event.status === 'completed');
         });
+        await waitFor('group command executed', async () => (
+            relay.groupStore.lastCommand(group.groupId)?.status === 'executed'
+        ));
         const audit = relay.groupStore.get(group.groupId).audit;
         const auditTypes = audit.map((entry) => entry.type);
         if (!auditTypes.includes('parent-requested') || !auditTypes.includes('parent-decided')) {

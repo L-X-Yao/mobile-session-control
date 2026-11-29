@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { createRelay } from '../../server/src/relay.mjs';
-import { classifyRisk } from '../../server/src/relay/hooks.mjs';
+import { classifyRisk, HookStore } from '../../server/src/relay/hooks.mjs';
 
 const TIMING = {
     hookTimeoutMs: 5000,
@@ -221,6 +221,143 @@ async function phoneDecision(env, child, request, decision = 'allow') {
     });
 }
 
+test('parent and user deadlines are exclusive at the exact boundary', () => {
+    const groupId = `grp_${'b'.repeat(32)}`;
+    const parentTaskId = `tsk_${'b'.repeat(32)}`;
+    let now = 0;
+    let parentAvailable = true;
+    const store = new HookStore({ now: () => now, ttlMs: 999_999 });
+    const token = 'a'.repeat(64);
+    store.registerTask({
+        sessionId: 'sess_boundary',
+        taskId: `tsk_${'a'.repeat(32)}`,
+        hookToken: token,
+        cwd: '/tmp',
+    });
+    store.setGroupBinding('sess_boundary', { groupId, role: 'child' });
+    store.setGroupHooks({
+        groupForSession: () => ({
+            groupId,
+            state: 'active',
+            timing: {
+                parentWindowMs: 1000,
+                userWindowMs: 2000,
+                totalTtlMs: 3000,
+                hookTimeoutMs: 5000,
+            },
+            parentTaskId,
+            parentSessionId: 'sess_parent_boundary',
+            parentAvailable,
+        }),
+        noteGroupRequest: () => ({ frozen: false }),
+    });
+    const make = (toolUseId) => store.createRequest({
+        token,
+        sessionId: 'sess_boundary',
+        nativeSessionId: 'native-boundary',
+        toolUseId,
+        tool: 'Write',
+        action: { file_path: '/tmp/boundary.txt' },
+        nonce: 'n'.repeat(16),
+    });
+    const makeHigh = (toolUseId) => store.createRequest({
+        token,
+        sessionId: 'sess_boundary',
+        nativeSessionId: 'native-boundary',
+        toolUseId,
+        tool: 'Bash',
+        action: { command: 'rm -rf /tmp/boundary' },
+        nonce: 'n'.repeat(16),
+    });
+    const decide = (request) => store.decideParent({
+        requestId: request.requestId,
+        groupId,
+        parentSessionId: 'sess_parent_boundary',
+        nonce: request.nonce,
+        actionFingerprint: request.actionFingerprint,
+        decision: 'allow_once',
+    });
+
+    const early = make('toolu_early');
+    now = 999;
+    assert.equal(decide(early).status, 'decided');
+
+    now = 0;
+    const exact = make('toolu_exact');
+    now = 1000;
+    assert.throws(() => decide(exact), (error) => error.code === 'parent_timeout');
+    assert.equal(store.getRequest(exact.requestId).status, 'user_pending');
+
+    now = 2999;
+    const userEarly = store.decidePhone({
+        requestId: exact.requestId,
+        nonce: exact.nonce,
+        actionFingerprint: exact.actionFingerprint,
+        decision: 'allow_once',
+    });
+    assert.equal(userEarly.status, 'decided');
+
+    now = 0;
+    const late = make('toolu_late');
+    now = 1000;
+
+    store.sweep();
+    now = 3000;
+    assert.throws(() => store.decidePhone({
+        requestId: late.requestId,
+        nonce: late.nonce,
+        actionFingerprint: late.actionFingerprint,
+        decision: 'allow_once',
+    }), (error) => error.code === 'user_timeout');
+    assert.equal(store.getRequest(late.requestId).status, 'expired');
+
+    // A direct user card gets the user window from creation, not the longer
+    // parent+user total TTL.
+    now = 0;
+    const direct = makeHigh('toolu_direct');
+    assert.equal(direct.status, 'user_pending');
+    assert.equal(Date.parse(direct.expiresAt), 2000);
+    now = 1999;
+    assert.equal(store.decidePhone({
+        requestId: direct.requestId,
+        nonce: direct.nonce,
+        actionFingerprint: direct.actionFingerprint,
+        decision: 'deny',
+    }).status, 'decided');
+    now = 0;
+    const directLate = makeHigh('toolu_direct_late');
+    now = 2000;
+    assert.throws(() => store.decidePhone({
+        requestId: directLate.requestId,
+        nonce: directLate.nonce,
+        actionFingerprint: directLate.actionFingerprint,
+        decision: 'deny',
+    }), (error) => error.code === 'user_timeout');
+
+    // A computer-owned child question is not re-pinned to the phone when the
+    // parent is unavailable.
+    store.setOwner('sess_boundary', 'computer');
+    parentAvailable = false;
+    const question = store.createRequest({
+        token,
+        sessionId: 'sess_boundary',
+        nativeSessionId: 'native-boundary',
+        toolUseId: 'toolu_computer_question',
+        tool: 'AskUserQuestion',
+        action: {
+            questions: [{
+                question: 'Pick one',
+                options: [{ label: 'A' }, { label: 'B' }],
+                multiSelect: false,
+            }],
+        },
+        nonce: 'n'.repeat(16),
+    });
+    assert.equal(question.status, 'user_pending');
+    assert.equal(question.pinnedOwner, 'computer');
+    assert.deepEqual(question.allowedActions, []);
+});
+
 test('group registration validates root containment, managed tasks and auth', async (t) => {
     const env = await setup(t);
     const child = await addChild(env);
@@ -266,6 +403,59 @@ test('group registration validates root containment, managed tasks and auth', as
     assert.equal(escaped.body.error, 'group_child_outside_root');
 });
 
+test('a parent root symlink change fails the child hook closed', async (t) => {
+    const relay = await createRelay({ port: 0 });
+    t.after(() => relay.close());
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'msc-group-parent-link-'));
+    fs.chmodSync(root, 0o700);
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    const rootA = path.join(root, 'root-a');
+    const rootB = path.join(root, 'root-b');
+    const childCwd = path.join(rootA, 'child');
+    fs.mkdirSync(childCwd, { recursive: true, mode: 0o700 });
+    fs.mkdirSync(rootB, { recursive: true, mode: 0o700 });
+    const link = path.join(root, 'link');
+    fs.symlinkSync(rootA, link);
+    const parent = await makeTask(relay, { cwd: link, name: 'parent-link' });
+    const child = await makeTask(relay, { cwd: childCwd, name: 'child-link' });
+    const registered = await registerGroup(relay, {
+        groupId: `grp_${crypto.randomBytes(16).toString('hex')}`,
+        token: newToken(),
+        parent,
+        children: [child],
+    });
+    assert.equal(registered.status, 201);
+    fs.unlinkSync(link);
+    fs.symlinkSync(rootB, link);
+    const blocked = await createHook({ relay }, child);
+    assert.equal(blocked.status, 409);
+    assert.equal(blocked.body.error, 'group_child_mismatch');
+});
+
+test('relay rejects a nested group even when roots contain each other', async (t) => {
+    const env = await setup(t);
+    const child = await addChild(env);
+    const bRoot = path.join(env.project, 'b-root');
+    const bChildRoot = path.join(bRoot, 'b-child');
+    fs.mkdirSync(bChildRoot, { recursive: true, mode: 0o700 });
+    const parentB = await makeTask(env.relay, { cwd: bRoot, name: 'parent-b' });
+    const childB = await makeTask(env.relay, { cwd: bChildRoot, name: 'child-b' });
+    const groupB = newGroupId();
+    const tokenB = newToken();
+    const registeredB = await registerGroup(env.relay, {
+        groupId: groupB, token: tokenB, parent: parentB, children: [childB],
+    });
+    assert.equal(registeredB.status, 201);
+    const nested = await registerGroup(env.relay, {
+        groupId: env.groupId,
+        token: env.token,
+        parent: env.parent,
+        children: [child, parentB],
+    });
+    assert.equal(nested.status, 400);
+    assert.equal(nested.body.error, 'group_child_mismatch');
+});
+
 test('a realpath change after registration fails the child hook closed', async (t) => {
     const env = await setup(t);
     const child = await addChild(env);
@@ -301,6 +491,15 @@ test('parent allows a medium child request once; the hook consumes it', async (t
         phoneBefore.body.items.some((item) => item.requestId === created.body.requestId),
         false,
     );
+    const silentEvents = await json(
+        `${env.relay.url}/v1/sessions/${child.sessionId}/events?after=0`,
+        { headers: { authorization: `Bearer ${child.clientToken}` } },
+    );
+    assert.equal(
+        silentEvents.body.events.some((event) => event.requestId === created.body.requestId
+            && (event.type === 'permission-request' || event.type === 'question-request')),
+        false,
+    );
 
     const stale = await decideParent(env, created.body, { expectedRevision: 2 });
     assert.equal(stale.status, 409);
@@ -317,8 +516,15 @@ test('parent allows a medium child request once; the hook consumes it', async (t
     const summary = await json(`${env.relay.url}/v1/groups/${env.groupId}`, {
         headers: { authorization: `Bearer ${env.token}` },
     });
-    assert.equal(summary.body.lastCommand.status, 'executed');
+    assert.equal(summary.body.lastCommand.status, 'consumed');
     assert.equal(summary.body.pendingParent, 0);
+    env.relay.appendManagedEvent(child.sessionId, {
+        type: 'turn-end', status: 'completed', eventId: 'evt-group-executed',
+    });
+    const executed = await json(`${env.relay.url}/v1/groups/${env.groupId}`, {
+        headers: { authorization: `Bearer ${env.token}` },
+    });
+    assert.equal(executed.body.lastCommand.status, 'executed');
 
     const replay = await poll(env, child, created.body, created.body.nonce);
     assert.equal(replay.status, 409);
@@ -434,11 +640,84 @@ test('the parent window escalates to the user and never allows by timeout', asyn
     assert.ok(item);
     assert.equal(item.trigger, 'parent_timeout');
     assert.equal(item.parentDecision, 'none');
+    const events = await json(
+        `${env.relay.url}/v1/sessions/${child.sessionId}/events?after=0`,
+        { headers: { authorization: `Bearer ${child.clientToken}` } },
+    );
+    const card = events.body.events.find((event) => event.requestId === created.body.requestId
+        && event.type === 'permission-request');
+    assert.ok(card);
+    assert.equal(card.trigger, 'parent_timeout');
+    assert.equal(card.pinnedOwner, 'phone');
+    assert.ok(card.allowedActions.includes('allow_once'));
 
     const summary = await json(`${env.relay.url}/v1/groups/${env.groupId}`, {
         headers: { authorization: `Bearer ${env.token}` },
     });
     assert.ok(summary.body.audit.some((entry) => entry.type === 'parent-timeout'));
+});
+
+test('a parent decision just inside the window is consumable', async (t) => {
+    const env = await setup(t);
+    const child = await addChild(env);
+    await syncGroup(env);
+    const created = await createHook(env, child);
+    await sleep(100);
+    const decided = await decideParent(env, created.body);
+    assert.equal(decided.status, 202);
+    const consumed = await poll(env, child, created.body, created.body.nonce);
+    assert.equal(consumed.body.decision, 'allow_once');
+});
+
+test('a stopped parent escalates immediately instead of waiting 90 seconds', async (t) => {
+    const env = await setup(t);
+    const child = await addChild(env);
+    await syncGroup(env);
+    env.relay.setManagedState(env.parent.sessionId, {
+        state: 'stopped', reasonCode: 'stopped_by_user',
+    });
+    const created = await createHook(env, child);
+    assert.equal(created.status, 201);
+    assert.equal(created.body.status, 'user_pending');
+    assert.equal(created.body.trigger, 'parent_unavailable');
+    assert.equal(created.body.pinnedOwner, 'phone');
+    const inbox = await groupInbox(env);
+    assert.equal(inbox.status, 409);
+    assert.equal(inbox.body.error, 'parent_unavailable');
+});
+
+test('parent stop-child queues an audited stop and reports execution', async (t) => {
+    const env = await setup(t);
+    const child = await addChild(env);
+    await syncGroup(env);
+    await createHook(env, child);
+    const commandId = `cmd_${crypto.randomBytes(8).toString('hex')}`;
+    const stopped = await json(
+        `${env.relay.url}/v1/groups/${env.groupId}/children/${child.taskId}/stop`,
+        {
+            method: 'POST',
+            headers: {
+                authorization: `Bearer ${env.token}`,
+                'content-type': 'application/json',
+            },
+            body: JSON.stringify({ commandId }),
+        },
+    );
+    assert.equal(stopped.status, 202, JSON.stringify(stopped.body));
+    assert.ok(Number.isSafeInteger(stopped.body.commandSeq));
+    const session = env.relay.sessions.get(child.sessionId);
+    assert.equal(session.commands.some((command) => command.type === 'stop'
+        && command.groupCommandId === commandId), true);
+    env.relay.ackManagedInput(child.sessionId, {
+        messageSeq: session.nextMessageSeq - 1,
+        commandSeq: session.nextCommandSeq - 1,
+    });
+    const summary = await json(`${env.relay.url}/v1/groups/${env.groupId}`, {
+        headers: { authorization: `Bearer ${env.token}` },
+    });
+    assert.equal(summary.body.lastCommand.status, 'executed');
+    assert.ok(summary.body.audit.some((entry) => entry.type === 'child-stopped'
+        && entry.taskId === child.taskId));
 });
 
 test('the user timeout expires, stops the child turn and never executes', async (t) => {
@@ -556,6 +835,123 @@ test('pause blocks new approvals and parent decisions; close revokes and reverts
     assert.equal(p0.body.allowedActions.includes('allow_once'), true);
 });
 
+test('group state and token sync after the parent session closes', async (t) => {
+    const env = await setup(t);
+    const child = await addChild(env);
+    await syncGroup(env);
+    const pending = await createHook(env, child);
+    assert.equal(pending.body.status, 'pending_parent');
+    const closedSession = await json(
+        `${env.relay.url}/v1/sessions/${env.parent.sessionId}/close`,
+        {
+            method: 'POST',
+            headers: { authorization: `Bearer ${env.parent.clientToken}` },
+        },
+    );
+    assert.equal(closedSession.status, 200);
+    const staleRead = await json(`${env.relay.url}/v1/groups/${env.groupId}`, {
+        headers: { authorization: `Bearer ${env.token}` },
+    });
+    assert.equal(staleRead.status, 409);
+    assert.equal(staleRead.body.error, 'parent_unavailable');
+    const staleStop = await json(
+        `${env.relay.url}/v1/groups/${env.groupId}/children/${child.taskId}/stop`,
+        {
+            method: 'POST',
+            headers: {
+                authorization: `Bearer ${env.token}`,
+                'content-type': 'application/json',
+            },
+            body: JSON.stringify({ commandId: `cmd_${crypto.randomBytes(8).toString('hex')}` }),
+        },
+    );
+    assert.equal(staleStop.status, 409);
+    assert.equal(staleStop.body.error, 'parent_unavailable');
+
+    const paused = await syncGroup(env, { state: 'paused', revision: 2 });
+    assert.equal(paused.state, 'paused');
+    const closed = await syncGroup(env, { state: 'closed', revision: 3 });
+    assert.equal(closed.state, 'closed');
+    const revoked = await poll(env, child, pending.body, pending.body.nonce);
+    assert.equal(revoked.status, 200);
+    assert.equal(revoked.body.status, 'revoked');
+
+    const rotatedToken = newToken();
+    const rotated = await registerGroup(env.relay, {
+        groupId: env.groupId,
+        token: rotatedToken,
+        parent: env.parent,
+        children: env.children,
+        state: 'closed',
+        revision: 4,
+    });
+    assert.equal(rotated.status, 201, JSON.stringify(rotated.body));
+    const oldToken = await json(`${env.relay.url}/v1/groups/${env.groupId}`, {
+        headers: { authorization: `Bearer ${env.token}` },
+    });
+    assert.equal(oldToken.status, 401);
+    const newTokenRead = await json(`${env.relay.url}/v1/groups/${env.groupId}`, {
+        headers: { authorization: `Bearer ${rotatedToken}` },
+    });
+    assert.equal(newTokenRead.status, 409);
+    assert.equal(newTokenRead.body.error, 'group_closed');
+});
+
+test('a phone handoff cannot target a parent-pending request', async (t) => {
+    const env = await setup(t);
+    const child = await addChild(env);
+    await syncGroup(env);
+    const created = await createHook(env, child);
+    assert.equal(created.body.status, 'pending_parent');
+    const handoff = await json(`${env.relay.url}/v1/sessions/${child.sessionId}/commands`, {
+        method: 'POST',
+        headers: {
+            authorization: `Bearer ${child.clientToken}`,
+            'content-type': 'application/json',
+        },
+        body: JSON.stringify({
+            commandId: `cmd_${crypto.randomBytes(8).toString('hex')}`,
+            type: 'handoff',
+            relaySessionId: child.sessionId,
+            payload: { requestId: created.body.requestId },
+            expectedRevision: 1,
+        }),
+    });
+    assert.equal(handoff.status, 409);
+    assert.equal(handoff.body.error, 'decision_not_pending');
+    const inbox = await groupInbox(env);
+    assert.equal(inbox.body.requests.some(
+        (entry) => entry.requestId === created.body.requestId,
+    ), true);
+    const allowed = await decideParent(env, created.body);
+    assert.equal(allowed.status, 202);
+});
+
+test('a grouped child instruction is limited to 2000 characters', async (t) => {
+    const env = await setup(t);
+    const child = await addChild(env);
+    await syncGroup(env);
+    const send = (content) => json(`${env.relay.url}/v1/sessions/${child.sessionId}/messages`, {
+        method: 'POST',
+        headers: {
+            authorization: `Bearer ${child.clientToken}`,
+            'content-type': 'application/json',
+        },
+        body: JSON.stringify({
+            commandId: `cmd_${crypto.randomBytes(8).toString('hex')}`,
+            type: 'message',
+            relaySessionId: child.sessionId,
+            payload: { content },
+            expectedRevision: 1,
+        }),
+    });
+    const tooLong = await send('x'.repeat(2001));
+    assert.equal(tooLong.status, 400);
+    assert.equal(tooLong.body.error, 'invalid_message_content');
+    const accepted = await send('y'.repeat(2000));
+    assert.equal(accepted.status, 202);
+});
+
 test('parent decisions deduplicate before revision checks and reject wrong nonce', async (t) => {
     const env = await setup(t);
     const child = await addChild(env);
@@ -612,6 +1008,42 @@ test('parent decisions deduplicate before revision checks and reject wrong nonce
 
     const second = await createHook(env, child, { toolUseId: 'toolu_second' });
     assert.equal(second.status, 201, JSON.stringify(second.body));
+    const failedCommandId = `cmd_${crypto.randomBytes(8).toString('hex')}`;
+    const failedBody = {
+        commandId: failedCommandId,
+        decision: 'allow',
+        nonce: second.body.nonce,
+        actionFingerprint: second.body.actionFingerprint,
+        expectedRevision: 1,
+    };
+    const failedFirst = await json(
+        `${env.relay.url}/v1/groups/${env.groupId}/requests/${second.body.requestId}/decision`,
+        {
+            method: 'POST',
+            headers: {
+                authorization: `Bearer ${env.token}`,
+                'content-type': 'application/json',
+            },
+            body: JSON.stringify(failedBody),
+        },
+    );
+    assert.equal(failedFirst.status, 409);
+    assert.equal(failedFirst.body.error, 'group_revision_stale');
+    const failedRetry = await json(
+        `${env.relay.url}/v1/groups/${env.groupId}/requests/${second.body.requestId}/decision`,
+        {
+            method: 'POST',
+            headers: {
+                authorization: `Bearer ${env.token}`,
+                'content-type': 'application/json',
+            },
+            body: JSON.stringify(failedBody),
+        },
+    );
+    assert.equal(failedRetry.status, 409);
+    assert.equal(failedRetry.body.error, 'group_revision_stale');
+    assert.equal(failedRetry.body.duplicate, true);
+    assert.equal(Object.keys(failedRetry.body).includes('0'), false);
     const wrongNonce = await decideParent(env, second.body, {
         nonce: 'n'.repeat(32), expectedRevision: 2,
     });
@@ -686,6 +1118,8 @@ test('the parent own request is P0 and cannot be a group decision target', async
 test('parent control commands are machine-allowed only in the parent task', async (t) => {
     const env = await setup(t);
     const child = await addChild(env);
+    const textChild = await addChild(env, 'text-child');
+    const proseChild = await addChild(env, 'prose-child');
     await syncGroup(env);
     const cwd = env.project;
     const classify = (command, role) => classifyRisk({
@@ -705,6 +1139,36 @@ test('parent control commands are machine-allowed only in the parent task', asyn
     assert.equal(classify('msc group inbox && rm x', 'parent'), 'trust_boundary');
     assert.equal(classify('msc group inbox', 'child'), 'trust_boundary');
     assert.equal(classify('msc group inbox', null), 'trust_boundary');
+    assert.equal(
+        classify('msc group decide dec_a allow --reason "$(printf x)"', 'parent'),
+        'trust_boundary',
+    );
+    assert.equal(
+        classify('msc group decide dec_a allow --reason "`printf x`"', 'parent'),
+        'trust_boundary',
+    );
+    assert.equal(
+        classify('msc group decide dec_a allow --reason "${HOME}"', 'parent'),
+        'trust_boundary',
+    );
+    assert.equal(
+        classifyRisk({
+            tool: 'Write',
+            action: { file_path: path.join(cwd, 'a.txt'), content: 'http://127.0.0.1:8787/v1/sessions' },
+            cwd,
+            role: 'child',
+        }),
+        'trust_boundary',
+    );
+    assert.equal(
+        classifyRisk({
+            tool: 'Write',
+            action: { file_path: path.join(cwd, 'b.txt'), content: 'permission mode: bypassPermissions' },
+            cwd,
+            role: 'child',
+        }),
+        'trust_boundary',
+    );
 
     const inboxCommand = await createHook(env, env.parent, {
         tool: 'Bash',
@@ -725,6 +1189,25 @@ test('parent control commands are machine-allowed only in the parent task', asyn
     assert.equal(childCommand.body.risk, 'trust_boundary');
     assert.equal(childCommand.body.status, 'user_pending');
     assert.equal(childCommand.body.allowedActions.includes('allow_once'), false);
+
+    const textReference = await createHook(env, textChild, {
+        tool: 'Write',
+        action: {
+            file_path: path.join(textChild.cwd, 'notes.txt'),
+            content: 'draft: msc group decide dec_abcdef allow',
+        },
+        toolUseId: 'toolu_child_text',
+    });
+    assert.equal(textReference.body.risk, 'trust_boundary');
+    const prose = await createHook(env, proseChild, {
+        tool: 'Write',
+        action: {
+            file_path: path.join(proseChild.cwd, 'about.txt'),
+            content: 'the msc project keeps task notes here',
+        },
+        toolUseId: 'toolu_child_prose',
+    });
+    assert.equal(prose.body.risk, 'medium');
 });
 
 test('three parent denies create one visibility-only summary card', async (t) => {
@@ -743,8 +1226,58 @@ test('three parent denies create one visibility-only summary card', async (t) =>
     const summaries = phone.body.items.filter((item) => item.kind === 'summary');
     assert.equal(summaries.length, 1);
     assert.deepEqual(summaries[0].allowedActions, []);
+    const lastDeny = await json(`${env.relay.url}/v1/groups/${env.groupId}`, {
+        headers: { authorization: `Bearer ${env.token}` },
+    });
+    assert.equal(lastDeny.body.lastCommand.status, 'consumed');
+    env.relay.appendManagedEvent(child.sessionId, {
+        type: 'turn-end', status: 'completed', eventId: 'evt-deny-executed',
+    });
+    const denyExecuted = await json(`${env.relay.url}/v1/groups/${env.groupId}`, {
+        headers: { authorization: `Bearer ${env.token}` },
+    });
+    assert.equal(denyExecuted.body.lastCommand.status, 'executed');
     const fourth = await createHook(env, child, { toolUseId: 'toolu_deny_after' });
     assert.equal(fourth.body.status, 'pending_parent');
+});
+
+test('a user-timeout stop signal survives a relay restart', async (t) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'msc-group-timeout-state-'));
+    fs.chmodSync(dir, 0o700);
+    const stateFile = path.join(dir, 'state.json');
+    const root = path.join(dir, 'project');
+    const childRoot = path.join(root, 'child');
+    fs.mkdirSync(childRoot, { recursive: true, mode: 0o700 });
+    const options = {
+        port: 0,
+        stateFile,
+        groupParentWindowMs: TIMING.parentWindowMs,
+        groupUserWindowMs: TIMING.userWindowMs,
+        groupTotalTtlMs: TIMING.totalTtlMs,
+    };
+    let relay = await createRelay(options);
+    t.after(async () => {
+        await relay.close().catch(() => {});
+        fs.rmSync(dir, { recursive: true, force: true });
+    });
+    const parent = await makeTask(relay, { cwd: root, name: 'timeout-parent' });
+    const child = await makeTask(relay, { cwd: childRoot, name: 'timeout-child' });
+    const groupId = newGroupId();
+    const token = newToken();
+    const registered = await registerGroup(relay, {
+        groupId, token, parent, children: [child],
+    });
+    assert.equal(registered.status, 201);
+    const request = await createHook({ relay }, child);
+    await sleep(TIMING.parentWindowMs + TIMING.userWindowMs + 150);
+    const expired = await poll({ relay }, child, request.body, request.body.nonce);
+    assert.equal(expired.body.status, 'expired');
+    await relay.close();
+    relay = await createRelay(options);
+    const timeouts = relay.takeGroupUserTimeouts();
+    assert.equal(timeouts.length, 1);
+    assert.equal(timeouts[0].requestId, request.body.requestId);
+    assert.equal(timeouts[0].childTaskId ?? timeouts[0].taskId, child.taskId);
 });
 
 test('group state and pending parent decisions survive a relay restart', async (t) => {
@@ -752,7 +1285,8 @@ test('group state and pending parent decisions survive a relay restart', async (
     fs.chmodSync(dir, 0o700);
     const stateFile = path.join(dir, 'state.json');
     const root = path.join(dir, 'project');
-    fs.mkdirSync(root, { mode: 0o700 });
+    const childRoot = path.join(root, 'child');
+    fs.mkdirSync(childRoot, { recursive: true, mode: 0o700 });
     const timing = { ...TIMING, hookTimeoutMs: 20_000, parentWindowMs: 5000,
         userWindowMs: 5000, totalTtlMs: 10_000 };
     let relay = await createRelay({
@@ -769,7 +1303,7 @@ test('group state and pending parent decisions survive a relay restart', async (
     let child;
     {
         parent = await makeTask(relay, { cwd: root, name: 'parent' });
-        child = await makeTask(relay, { cwd: path.join(root, 'child'), name: 'child' });
+        child = await makeTask(relay, { cwd: childRoot, name: 'child' });
     }
     const groupId = newGroupId();
     const token = newToken();

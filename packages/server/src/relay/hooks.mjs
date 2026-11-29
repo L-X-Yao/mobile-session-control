@@ -190,9 +190,6 @@ function classifyBash(command, cwd) {
 
 export function classifyRisk({ tool, action, cwd, role = null }) {
     if (typeof tool !== 'string' || tool.length === 0) return 'high';
-    if (referencesTrustMaterial(action)) return 'trust_boundary';
-    if (tool === 'AskUserQuestion') return 'question';
-    if (tool.startsWith('mcp__')) return 'trust_boundary';
     if (tool === 'Bash') {
         const command = action?.command;
         if (typeof command === 'string' && /(^|\s)msc(?=\s|$)/.test(command)) {
@@ -201,8 +198,12 @@ export function classifyRisk({ tool, action, cwd, role = null }) {
             return role === 'parent' && parentControlAllowed(command)
                 ? 'auto' : 'trust_boundary';
         }
+        if (referencesTrustMaterial(action)) return 'trust_boundary';
         return classifyBash(command, cwd);
     }
+    if (referencesTrustMaterial(action)) return 'trust_boundary';
+    if (tool === 'AskUserQuestion') return 'question';
+    if (tool.startsWith('mcp__')) return 'trust_boundary';
     if (READ_TOOLS.has(tool)) {
         const target = actionPath(action);
         if (target && cwd && pathInside(cwd, target)) return 'auto';
@@ -251,11 +252,19 @@ const PARENT_CONTROL_ACTIONS = new Set(['inbox', 'show', 'decide', 'stop-child']
 
 // Shell operators outside quotes. Quoted JSON in `--answers` is still one
 // argv token, so it is allowed; chaining, substitution and globs are not.
+// Inside double quotes `$`, backticks and `\` remain special in POSIX shells,
+// so they still reject the command; single quotes are literal.
 function shellOperatorsOutsideQuotes(command) {
     let quote = null;
     for (const ch of command) {
-        if (quote) {
-            if (ch === quote) quote = null;
+        if (quote === "'") {
+            if (ch === "'") quote = null;
+            continue;
+        }
+        if (quote === '"') {
+            if (ch === '"') quote = null;
+            else if (ch === '$' || ch === '`' || ch === '\\'
+                || ch === '\n' || ch === '\r') return true;
             continue;
         }
         if (ch === "'" || ch === '"') {
@@ -318,7 +327,7 @@ function referencesTrustMaterial(action) {
     } catch {
         return true;
     }
-    return /hook\.token|\/v1\/hooks|groupToken|relaySessionId|\/tasks\/tsk_[a-f0-9]/i
+    return /hook\.token|\/v1\/(?:hooks|sessions|groups)\b|groupToken|relaySessionId|\/tasks\/tsk_[a-f0-9]|\bmsc\s+(?:group|start|trust|list|inbox|decide|stop|attach|--)\b|permission\s*(?:mode|override)|dangerously-skip-permissions|bypassPermissions|allowedTools|\.claude\/settings|\/hooks\/settings\.json/i
         .test(serialized);
 }
 
@@ -485,6 +494,15 @@ export class HookStore {
         request.parentDecision = 'none';
         request.pinnedOwner = request.risk === 'question' ? owner : owner;
         request.allowedActions = groupUserAllowedActions(request.risk, request.pinnedOwner);
+        const group = this.groupForSession?.(request.sessionId) || null;
+        const windowMs = Number.isSafeInteger(request.userWindowMs) && request.userWindowMs > 0
+            ? request.userWindowMs
+            : (group?.timing?.userWindowMs ?? 900_000);
+        const totalDeadline = Date.parse(request.expiresAt);
+        const userDeadline = this.now() + windowMs;
+        request.expiresAt = new Date(Number.isFinite(totalDeadline)
+            ? Math.min(totalDeadline, userDeadline)
+            : userDeadline).toISOString();
         request.escalatedAt = new Date(this.now()).toISOString();
         const actor = trigger === 'parent_escalated' ? 'parent' : 'system';
         this.record(request, 'escalated', actor);
@@ -615,6 +633,7 @@ export class HookStore {
             request.groupId = effectiveGroup.groupId;
             request.parentTaskId = effectiveGroup.parentTaskId;
             request.parentSessionId = effectiveGroup.parentSessionId;
+            request.userWindowMs = effectiveGroup.timing.userWindowMs;
             const note = this.noteGroupRequest?.(effectiveGroup.groupId)
                 || { frozen: false };
             const frozen = Boolean(note.frozen || request.frozen);
@@ -632,12 +651,17 @@ export class HookStore {
                 request.status = 'user_pending';
                 request.trigger = frozen ? 'group_burst'
                     : (delegable ? 'parent_unavailable' : 'high_risk');
-                request.pinnedOwner = frozen ? 'computer'
-                    : (risk === 'question' ? 'phone' : task.owner);
+                request.pinnedOwner = frozen ? 'computer' : task.owner;
                 request.allowedActions = groupUserAllowedActions(
                     risk, request.pinnedOwner,
                 );
                 request.frozen = frozen;
+                request.burstStarted = Boolean(note.started);
+                // A direct user card has no parent window: its 900-second
+                // window starts now, capped by the total TTL.
+                request.expiresAt = new Date(
+                    this.now() + effectiveGroup.timing.userWindowMs,
+                ).toISOString();
             }
         }
 
@@ -748,11 +772,12 @@ export class HookStore {
 
     handoff({ requestId }) {
         const request = this.getRequest(requestId);
-        if (!['pending', 'pending_parent', 'user_pending'].includes(request.status)) {
+        if (!['pending', 'user_pending'].includes(request.status)) {
             fail('decision_not_pending', 409);
         }
         if (request.kind !== 'permission') fail('question_not_pending', 409);
         request.pinnedOwner = 'computer';
+        request.handedOff = true;
         request.allowedActions = ['stop', 'handoff'];
         this.record(request, 'handed_off', 'user');
         return this.publicRequest(request);
@@ -824,6 +849,9 @@ export class HookStore {
         if (!request.groupId || request.groupId !== groupId) fail('request_not_child', 404);
         if (request.parentSessionId !== parentSessionId) fail('request_not_child', 404);
         if (request.status !== 'pending_parent') fail('decision_not_pending', 409);
+        if (request.pinnedOwner !== 'parent' || request.handedOff) {
+            fail('decision_owner_mismatch', 403);
+        }
         if (request.nonce !== nonce) fail('decision_nonce_invalid', 409);
         if (request.actionFingerprint !== fingerprint) fail('action_fingerprint_mismatch', 409);
         if (Date.parse(request.parentDeadline) <= this.now()) {
