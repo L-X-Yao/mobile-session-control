@@ -1,11 +1,16 @@
 package dev.lxyao.msc
 
 import android.Manifest
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
+import android.speech.RecognitionListener
+import android.speech.RecognizerIntent
+import android.speech.SpeechRecognizer
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.biometric.BiometricManager
 import androidx.biometric.BiometricPrompt
 import androidx.core.content.ContextCompat
@@ -416,6 +421,85 @@ private fun SessionCard(session: SessionInfo, state: UiState, model: MscViewMode
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun ChatScreen(state: UiState, model: MscViewModel) {
+    val context = LocalContext.current
+    val recognizer = remember {
+        if (Build.VERSION.SDK_INT >= 31
+            && runCatching { SpeechRecognizer.isOnDeviceRecognitionAvailable(context) }
+                .getOrDefault(false)
+        ) {
+            // Hard on-device factory: a device without the model returns null
+            // and the button stays disabled. There is no implicit activity
+            // launch and therefore no ActivityNotFoundException path.
+            runCatching { SpeechRecognizer.createOnDeviceSpeechRecognizer(context) }
+                .getOrNull()
+        } else {
+            null
+        }
+    }
+    var speechUnavailable by remember { mutableStateOf(false) }
+    var speechError by remember { mutableStateOf<String?>(null) }
+    val offlineSpeech = recognizer != null && !speechUnavailable
+    val recognitionListener = remember(recognizer) {
+        object : RecognitionListener {
+            override fun onResults(results: Bundle?) {
+                speechError = null
+                val text = results
+                    ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                    ?.firstOrNull()
+                if (!text.isNullOrBlank()) model.appendInput(text)
+            }
+            override fun onError(error: Int) {
+                when (error) {
+                    SpeechRecognizer.ERROR_LANGUAGE_NOT_SUPPORTED,
+                    SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE -> {
+                        speechUnavailable = true
+                        speechError = "无离线语音（模型不可用）"
+                    }
+                    SpeechRecognizer.ERROR_NO_MATCH,
+                    SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> speechError = "未识别到语音"
+                    else -> speechError = "语音识别失败 ($error)"
+                }
+            }
+            override fun onReadyForSpeech(params: Bundle?) {}
+            override fun onBeginningOfSpeech() {}
+            override fun onRmsChanged(rmsdB: Float) {}
+            override fun onBufferReceived(buffer: ByteArray?) {}
+            override fun onEndOfSpeech() {}
+            override fun onPartialResults(partialResults: Bundle?) {}
+            override fun onEvent(eventType: Int, params: Bundle?) {}
+        }
+    }
+    LaunchedEffect(recognizer, recognitionListener) {
+        recognizer?.setRecognitionListener(recognitionListener)
+    }
+    DisposableEffect(recognizer) {
+        onDispose { recognizer?.destroy() }
+    }
+    val speechIntent = remember {
+        Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+            putExtra(
+                RecognizerIntent.EXTRA_LANGUAGE_MODEL,
+                RecognizerIntent.LANGUAGE_MODEL_FREE_FORM,
+            )
+        }
+    }
+    val permissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission(),
+    ) { granted ->
+        if (granted) recognizer?.startListening(speechIntent)
+    }
+    val startVoice: () -> Unit = {
+        val active = recognizer
+        if (active != null) {
+            if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO)
+                == PackageManager.PERMISSION_GRANTED
+            ) {
+                active.startListening(speechIntent)
+            } else {
+                permissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+            }
+        }
+    }
     val listState = rememberLazyListState()
     LaunchedEffect(state.events.size) {
         if (state.events.isNotEmpty()) listState.animateScrollToItem(state.events.size - 1)
@@ -446,22 +530,37 @@ private fun ChatScreen(state: UiState, model: MscViewModel) {
             )
         },
         bottomBar = {
-            Row(
+            Column(
                 modifier = Modifier
                     .background(MaterialTheme.colorScheme.surface)
                     .padding(10.dp)
                     .imePadding(),
-                verticalAlignment = Alignment.CenterVertically,
             ) {
-                OutlinedTextField(
-                    value = state.input,
-                    onValueChange = model::setInput,
-                    placeholder = { Text("输入消息") },
-                    maxLines = 3,
-                    modifier = Modifier.weight(1f),
-                )
-                Spacer(Modifier.width(8.dp))
-                Button(onClick = model::send) { Text("发送") }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    OutlinedTextField(
+                        value = state.input,
+                        onValueChange = model::setInput,
+                        placeholder = { Text("输入消息") },
+                        maxLines = 3,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    TextButton(
+                        onClick = startVoice,
+                        enabled = offlineSpeech && !state.busy,
+                    ) {
+                        Text(if (offlineSpeech) "语音" else "无离线语音")
+                    }
+                    Button(onClick = model::send) { Text("发送") }
+                }
+                speechError?.let {
+                    Text(
+                        it,
+                        color = MaterialTheme.colorScheme.error,
+                        style = MaterialTheme.typography.bodySmall,
+                        modifier = Modifier.padding(top = 4.dp),
+                    )
+                }
             }
         },
     ) { padding ->

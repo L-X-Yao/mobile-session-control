@@ -344,6 +344,8 @@ export async function createRelay({
     groupBurstWindowMs = 10 * 60 * 1000,
     groupQuietMs = 10 * 60 * 1000,
     onGroupParentPending = null,
+    pushQuietHours = null,
+    pushPerTaskIntervalMs = 0,
     rateLimit = 0,
     rateLimitWindowMs = 1000,
 } = {}) {
@@ -377,6 +379,19 @@ export async function createRelay({
     }
     if (onGroupParentPending !== null && typeof onGroupParentPending !== 'function') {
         throw new Error('INVALID_GROUP_PARENT_CALLBACK');
+    }
+    if (pushQuietHours !== null) {
+        if (typeof pushQuietHours !== 'object' || Array.isArray(pushQuietHours)
+            || !Number.isInteger(pushQuietHours.startHour)
+            || !Number.isInteger(pushQuietHours.endHour)
+            || pushQuietHours.startHour < 0 || pushQuietHours.startHour > 23
+            || pushQuietHours.endHour < 0 || pushQuietHours.endHour > 23
+            || pushQuietHours.startHour === pushQuietHours.endHour) {
+            throw new Error('INVALID_PUSH_QUIET_HOURS');
+        }
+    }
+    if (!Number.isSafeInteger(pushPerTaskIntervalMs) || pushPerTaskIntervalMs < 0) {
+        throw new Error('INVALID_PUSH_INTERVAL');
     }
     if (!Number.isInteger(rateLimit) || rateLimit < 0) throw new Error('INVALID_RATE_LIMIT');
     if (!Number.isInteger(rateLimitWindowMs) || rateLimitWindowMs < 1) {
@@ -639,8 +654,30 @@ export async function createRelay({
     }
     if (evictClosedSessions()) persist();
 
+    function inQuietHours(now = new Date()) {
+        if (pushQuietHours === null) return false;
+        const hour = now.getHours();
+        const { startHour, endHour } = pushQuietHours;
+        if (startHour < endHour) return hour >= startHour && hour < endHour;
+        return hour >= startHour || hour < endHour;
+    }
+
+    const lastPushBySession = new Map();
+
     function notifyPush(payload) {
         if (pushEndpoints.size === 0) return;
+        // Quiet hours and the per-task floor suppress pushes only; the card
+        // stays in the inbox and is visible on the next refresh.
+        if (inQuietHours()) return;
+        if (payload.type === 'approval' && pushPerTaskIntervalMs > 0
+            && typeof payload.sessionId === 'string') {
+            const last = lastPushBySession.get(payload.sessionId) || 0;
+            if (Date.now() - last < pushPerTaskIntervalMs) return;
+            lastPushBySession.set(payload.sessionId, Date.now());
+            if (lastPushBySession.size > 500) {
+                lastPushBySession.delete(lastPushBySession.keys().next().value);
+            }
+        }
         const body = JSON.stringify(payload);
         for (const endpoint of pushEndpoints) {
             void resolveSafePushEndpoint(endpoint).then((safe) => {

@@ -51,6 +51,8 @@ inside the config are rejected. Required and optional fields:
 | `maxClosedSessions` | no | Retained closed sessions, 0-1000, default 100 |
 | `maxEventsPerSession` | no | Events kept per session, 0-1000000 (`0` unlimited), default 5000; the newest are kept and `seq` stays monotonic |
 | `persistDelayMs` | no | Debounce for event-driven snapshot writes, 0-5000 ms, default 250; `0` writes synchronously and `close()` always flushes |
+| `pushPerTaskIntervalMs` | no | Minimum interval between approval pushes for one task, 0-86400000 ms, default 60000; suppressed pushes remain in the inbox |
+| `pushQuietHours` | no | Local-time quiet window `{ startHour, endHour }`, both 0-23 and different; pushes are suppressed inside it, cards remain in the inbox |
 
 The state snapshot contains session tokens and message/event content. When
 `stateKeyFile` is set the snapshot is AES-256-GCM ciphertext; the service refuses
