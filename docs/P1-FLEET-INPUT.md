@@ -13,6 +13,9 @@ execution plan; it does not change the frozen P1 task-group contract.
   chat screen leaves composition.
 - The button is enabled only when the factory succeeds. Otherwise it shows
   `无离线语音` and is disabled.
+- `ERROR_LANGUAGE_NOT_SUPPORTED`/`ERROR_LANGUAGE_UNAVAILABLE` disable the
+  button and show `无离线语音（模型不可用）`; other errors show a visible
+  failure line. No model download is triggered automatically.
 - `RECORD_AUDIO` is requested at first use. Recognition text is appended to the
   current draft; the user still presses Send.
 - Offline build verified; a real device/recognizer remains `NO_DATA`.

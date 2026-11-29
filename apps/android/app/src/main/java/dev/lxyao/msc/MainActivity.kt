@@ -436,16 +436,30 @@ private fun ChatScreen(state: UiState, model: MscViewModel) {
             null
         }
     }
-    val offlineSpeech = recognizer != null
+    var speechUnavailable by remember { mutableStateOf(false) }
+    var speechError by remember { mutableStateOf<String?>(null) }
+    val offlineSpeech = recognizer != null && !speechUnavailable
     val recognitionListener = remember(recognizer) {
         object : RecognitionListener {
             override fun onResults(results: Bundle?) {
+                speechError = null
                 val text = results
                     ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
                     ?.firstOrNull()
                 if (!text.isNullOrBlank()) model.appendInput(text)
             }
-            override fun onError(error: Int) { /* no draft change */ }
+            override fun onError(error: Int) {
+                when (error) {
+                    SpeechRecognizer.ERROR_LANGUAGE_NOT_SUPPORTED,
+                    SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE -> {
+                        speechUnavailable = true
+                        speechError = "无离线语音（模型不可用）"
+                    }
+                    SpeechRecognizer.ERROR_NO_MATCH,
+                    SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> speechError = "未识别到语音"
+                    else -> speechError = "语音识别失败 ($error)"
+                }
+            }
             override fun onReadyForSpeech(params: Bundle?) {}
             override fun onBeginningOfSpeech() {}
             override fun onRmsChanged(rmsdB: Float) {}
@@ -516,28 +530,37 @@ private fun ChatScreen(state: UiState, model: MscViewModel) {
             )
         },
         bottomBar = {
-            Row(
+            Column(
                 modifier = Modifier
                     .background(MaterialTheme.colorScheme.surface)
                     .padding(10.dp)
                     .imePadding(),
-                verticalAlignment = Alignment.CenterVertically,
             ) {
-                OutlinedTextField(
-                    value = state.input,
-                    onValueChange = model::setInput,
-                    placeholder = { Text("输入消息") },
-                    maxLines = 3,
-                    modifier = Modifier.weight(1f),
-                )
-                Spacer(Modifier.width(8.dp))
-                TextButton(
-                    onClick = startVoice,
-                    enabled = offlineSpeech && !state.busy,
-                ) {
-                    Text(if (offlineSpeech) "语音" else "无离线语音")
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    OutlinedTextField(
+                        value = state.input,
+                        onValueChange = model::setInput,
+                        placeholder = { Text("输入消息") },
+                        maxLines = 3,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    TextButton(
+                        onClick = startVoice,
+                        enabled = offlineSpeech && !state.busy,
+                    ) {
+                        Text(if (offlineSpeech) "语音" else "无离线语音")
+                    }
+                    Button(onClick = model::send) { Text("发送") }
                 }
-                Button(onClick = model::send) { Text("发送") }
+                speechError?.let {
+                    Text(
+                        it,
+                        color = MaterialTheme.colorScheme.error,
+                        style = MaterialTheme.typography.bodySmall,
+                        modifier = Modifier.padding(top = 4.dp),
+                    )
+                }
             }
         },
     ) { padding ->
