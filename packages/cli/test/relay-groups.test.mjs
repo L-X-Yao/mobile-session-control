@@ -490,6 +490,32 @@ test('a realpath change revokes pending and decided group requests', async (t) =
         headers: { authorization: `Bearer ${env.token}` },
     });
     assert.ok(group.body.audit.some((entry) => entry.type === 'group-invalidated'));
+
+    fs.unlinkSync(link);
+    fs.symlinkSync(childReal, link);
+    const third = await createHook(env, child, { toolUseId: 'toolu_third_pending' });
+    assert.equal(third.body.status, 'pending_parent');
+    const thirdAllow = await decideParent(env, third.body);
+    assert.equal(thirdAllow.status, 202);
+    const thirdConsumed = await poll(env, child, third.body, third.body.nonce);
+    assert.equal(thirdConsumed.body.status, 'consumed');
+    relay.appendManagedEvent(child.sessionId, {
+        type: 'turn-end', status: 'completed', eventId: 'evt-third-executed',
+    });
+    const executed = await json(`${relay.url}/v1/groups/${env.groupId}`, {
+        headers: { authorization: `Bearer ${env.token}` },
+    });
+    assert.equal(executed.body.lastCommand.status, 'executed');
+
+    fs.unlinkSync(link);
+    fs.symlinkSync(outside, link);
+    const replay = await poll(env, child, third.body, third.body.nonce);
+    assert.equal(replay.status, 409);
+    assert.equal(replay.body.error, 'decision_consumed');
+    const unchanged = await json(`${relay.url}/v1/groups/${env.groupId}`, {
+        headers: { authorization: `Bearer ${env.token}` },
+    });
+    assert.equal(unchanged.body.lastCommand.status, 'executed');
 });
 
 test('relay rejects a nested group even when roots contain each other', async (t) => {

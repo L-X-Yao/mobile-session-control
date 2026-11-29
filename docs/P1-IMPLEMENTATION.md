@@ -102,9 +102,11 @@ settings until restart.
   the P0 phone/computer path.
 - Parent and child root realpaths are revalidated at registration, at every
   child hook request, before any parent/phone/computer decision and before the
-  hook consumes a decision. A change revokes the pending/decided request and
-  the hook denies; an already-decided command is marked failed. The relay also
-  rejects nested groups (a child that is another group's parent).
+  hook consumes a decision. A change revokes an active or decided request and
+  the hook denies; the matching group command is marked failed. Consumed,
+  expired and revoked requests keep their terminal answer and are never
+  rewritten by a later root change. The relay also rejects nested groups (a
+  child that is another group's parent).
 - If automatic token rotation fails, the parent task is marked failed
   (`group_rotation_failed`) and the relay reports `parent_unavailable`; the old
   token is not silently kept usable. The registry retries rotation on later

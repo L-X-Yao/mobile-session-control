@@ -1016,8 +1016,8 @@ export async function createRelay({
                         });
                         pendingGroupExecutions.set(request.sessionId, queued.slice(-50));
                     }
-                    if (result.status === 'revoked' && request.groupId
-                        && request.decidedCommandId) {
+                    if (result.status === 'revoked' && result.transitioned === true
+                        && request.groupId && request.decidedCommandId) {
                         groupStore.setCommandStatus(
                             request.groupId,
                             request.decidedCommandId,

@@ -709,7 +709,7 @@ export class HookStore {
     }
 
     revokeInvalidGroup(request) {
-        if (['consumed', 'expired', 'revoked'].includes(request.status)) return;
+        if (['consumed', 'expired', 'revoked'].includes(request.status)) return false;
         request.status = 'revoked';
         request.decision = 'deny';
         request.reason = 'group_child_mismatch';
@@ -718,6 +718,7 @@ export class HookStore {
             type: 'group-invalidated',
             request: this.publicRequest(request),
         });
+        return true;
     }
 
     poll({ token, requestId, nonce }) {
@@ -725,13 +726,27 @@ export class HookStore {
         const request = this.getRequest(requestId);
         if (request.sessionId !== task.sessionId) fail('hook_session_mismatch', 403);
         if (request.nonce !== nonce) fail('decision_nonce_invalid', 409);
+        // Terminal states are authoritative. A later root change must not
+        // rewrite a consumed/expired/revoked history or its command status.
+        if (request.status === 'consumed') fail('decision_consumed', 409);
+        if (request.status === 'expired' || request.status === 'revoked') {
+            return {
+                status: request.status,
+                requestId: request.requestId,
+                decision: 'deny',
+                reason: request.status,
+                transitioned: false,
+                actionFingerprint: request.actionFingerprint,
+            };
+        }
         if (this.groupBindingInvalid(request)) {
-            this.revokeInvalidGroup(request);
+            const transitioned = this.revokeInvalidGroup(request);
             return {
                 status: 'revoked',
                 requestId: request.requestId,
                 decision: 'deny',
                 reason: 'group_child_mismatch',
+                transitioned,
                 actionFingerprint: request.actionFingerprint,
             };
         }
@@ -755,7 +770,7 @@ export class HookStore {
                 status: request.status,
                 requestId: request.requestId,
                 decision: 'deny',
-                reason: request.status,
+                reason: request.reason || request.status,
                 actionFingerprint: request.actionFingerprint,
             };
         }
