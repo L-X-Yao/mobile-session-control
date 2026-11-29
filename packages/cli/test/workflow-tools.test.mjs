@@ -11,6 +11,10 @@ import { blockedStagedFile, isSensitive } from '../../../scripts/workflow-rules.
 
 const BACKUP = fileURLToPath(new URL('../../../scripts/backup-state.mjs', import.meta.url));
 const RELEASE = fileURLToPath(new URL('../../../scripts/release-artifacts.mjs', import.meta.url));
+const REVIEW = fileURLToPath(new URL('../../../scripts/review-packet.mjs', import.meta.url));
+const WORKFLOW_RULES = fileURLToPath(
+    new URL('../../../scripts/workflow-rules.mjs', import.meta.url),
+);
 
 test('workflow rules block nested private paths and non-regular modes', () => {
     assert.equal(
@@ -60,6 +64,51 @@ test('workflow rules mark sensitive source and protocol paths', () => {
     assert.equal(isSensitive('apps/web/style.css'), false);
     assert.equal(isSensitive('README.md'), false);
     assert.equal(isSensitive('docs/DEVELOPMENT-WORKFLOW.md'), false);
+});
+
+test('review packet pins a committed branch to a clean base diff', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'msc-review-'));
+    try {
+        fs.mkdirSync(path.join(dir, 'scripts'));
+        fs.copyFileSync(REVIEW, path.join(dir, 'scripts', 'review-packet.mjs'));
+        fs.copyFileSync(
+            WORKFLOW_RULES, path.join(dir, 'scripts', 'workflow-rules.mjs'),
+        );
+        const git = (...args) => {
+            const result = spawnSync('git', args, { cwd: dir, encoding: 'utf8' });
+            assert.equal(result.status, 0, result.stderr);
+            return result.stdout.trim();
+        };
+        git('init', '-b', 'main');
+        git('config', 'user.email', 'test@example.invalid');
+        git('config', 'user.name', 'Test');
+        fs.writeFileSync(path.join(dir, 'base.txt'), 'base\n');
+        git('add', 'scripts', 'base.txt');
+        git('commit', '-m', 'base');
+        git('checkout', '-b', 'feature');
+        fs.writeFileSync(path.join(dir, 'feature.txt'), 'feature\n');
+        git('add', 'feature.txt');
+        git('commit', '-m', 'feature');
+
+        const packet = spawnSync(process.execPath, [
+            path.join(dir, 'scripts', 'review-packet.mjs'), '--base', 'main',
+        ], { cwd: dir, encoding: 'utf8' });
+        assert.equal(packet.status, 0, packet.stderr);
+        assert.match(packet.stdout, /base: main \([0-9a-f]{7}\)/);
+        assert.match(packet.stdout, /diff-sha256: [0-9a-f]{64}/);
+        assert.match(packet.stdout, /changed files \(1\):/);
+        assert.match(packet.stdout, /feature\.txt/);
+        assert.match(packet.stdout, /worktree: clean/);
+
+        fs.writeFileSync(path.join(dir, 'dirty.txt'), 'dirty\n');
+        const dirty = spawnSync(process.execPath, [
+            path.join(dir, 'scripts', 'review-packet.mjs'), '--base', 'main',
+        ], { cwd: dir, encoding: 'utf8' });
+        assert.equal(dirty.status, 2);
+        assert.match(dirty.stderr, /clean worktree/);
+    } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
 });
 
 test('release artifacts reject a tag that does not match package.json', () => {

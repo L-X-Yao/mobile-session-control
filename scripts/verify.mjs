@@ -17,6 +17,9 @@ const SKIP_DIRS = new Set([
 function walk(dir, options = {}) {
     const out = [];
     for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+        // In a git worktree `.git` is a file, not a directory; skip both forms
+        // so the scan never reads the gitdir pointer or repository metadata.
+        if (entry.name === '.git') continue;
         if (entry.isSymbolicLink()) continue;
         const full = path.join(dir, entry.name);
         if (entry.isDirectory()) {

@@ -151,6 +151,8 @@ export function hydrateSession(raw) {
         workerCommandSeq,
         nativeSessionId: raw.nativeSessionId ?? null,
         pendingKind: raw.pendingKind ?? (raw.pendingPermission ? 'permission' : null),
+        messageIds: Array.isArray(raw.messageIds) ? raw.messageIds : [],
+        commandIds: Array.isArray(raw.commandIds) ? raw.commandIds : [],
         seenPermissions: new Set(raw.seenPermissions),
         eventsById: new Map(raw.eventsById),
     };

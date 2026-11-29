@@ -1,0 +1,418 @@
+#!/usr/bin/env node
+// Local msc CLI: start, list, stop and attach managed tasks. It does not call a
+// provider by itself; starting with a prompt delegates to Claude Code.
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
+import { validateNativeProfiles, readProfileKey, profileProviderEnv } from '../native/profiles.mjs';
+import {
+    createTaskRoot,
+    isTrustedCwd,
+    listTaskRoots,
+    newTaskId,
+    newTaskName,
+    readTaskRoot,
+    resolveStateHome,
+    trustCwd,
+    writeTask,
+} from './task-root.mjs';
+import {
+    assertClaudeCapabilities,
+    listBackgroundAgents,
+    startManagedTask,
+    stopManagedTask,
+    attachArgs,
+} from './native-bg.mjs';
+
+function fail(code) {
+    const error = new Error(code);
+    error.code = code;
+    throw error;
+}
+
+function parseArgs(argv) {
+    const options = {};
+    const positional = [];
+    for (let i = 0; i < argv.length; i += 1) {
+        const value = argv[i];
+        if (value.startsWith('--')) {
+            const key = value.slice(2);
+            if (key === 'json' || key === 'help') {
+                options[key] = true;
+                continue;
+            }
+            const next = argv[i + 1];
+            if (next === undefined || next.startsWith('--')) fail(`MSC_ARG_${key.toUpperCase()}_REQUIRED`);
+            options[key] = next;
+            i += 1;
+        } else {
+            positional.push(value);
+        }
+    }
+    return { options, positional };
+}
+
+function loadProfiles(file, home) {
+    if (typeof file !== 'string' || !path.isAbsolute(file)) fail('MSC_PROFILES_PATH_INVALID');
+    let parsed;
+    try {
+        parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
+    } catch {
+        fail('MSC_PROFILES_INVALID');
+    }
+    const raw = parsed?.native?.profiles ?? parsed?.profiles;
+    const profiles = validateNativeProfiles(raw, { home });
+    if (!profiles) fail('MSC_PROFILES_EMPTY');
+    return profiles;
+}
+
+function resolveClaudePath() {
+    const configured = process.env.MSC_CLAUDE_PATH;
+    if (configured) {
+        if (!path.isAbsolute(configured)) fail('MSC_CLAUDE_PATH_NOT_ABSOLUTE');
+        return configured;
+    }
+    try {
+        const found = execFileSync('which', ['claude'], { encoding: 'utf8' }).trim();
+        if (!path.isAbsolute(found)) fail('MSC_CLAUDE_NOT_FOUND');
+        return found;
+    } catch {
+        fail('MSC_CLAUDE_NOT_FOUND');
+    }
+}
+
+function managedConfigDir(stateHome, profileId) {
+    const dir = path.join(stateHome, 'claude-config', profileId);
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    fs.chmodSync(dir, 0o700);
+    return dir;
+}
+
+function managedEnv({ stateHome, profile, taskRoot }) {
+    const configDir = managedConfigDir(stateHome, profile.id);
+    const key = readProfileKey(profile);
+    const home = process.env.HOME;
+    if (typeof home !== 'string' || !path.isAbsolute(home)) fail('MSC_HOME_INVALID');
+    return {
+        HOME: home,
+        PATH: process.env.PATH || '/usr/local/bin:/usr/bin:/bin',
+        TMPDIR: taskRoot.tmpDir,
+        CLAUDE_CONFIG_DIR: configDir,
+        ...profileProviderEnv(profile, key),
+        DISABLE_TELEMETRY: '1',
+        DISABLE_ERROR_REPORTING: '1',
+        DISABLE_AUTOUPDATER: '1',
+        CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1',
+        CLAUDE_CODE_DISABLE_OFFICIAL_MARKETPLACE_AUTOINSTALL: '1',
+    };
+}
+
+function trustMarker(stateHome, profileId, cwd) {
+    const dir = managedConfigDir(stateHome, profileId);
+    const file = path.join(dir, '.claude.json');
+    let parsed = {};
+    if (fs.existsSync(file)) {
+        try { parsed = JSON.parse(fs.readFileSync(file, 'utf8')); } catch { parsed = {}; }
+    }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) parsed = {};
+    parsed.hasCompletedOnboarding = true;
+    parsed.projects = parsed.projects && typeof parsed.projects === 'object'
+        && !Array.isArray(parsed.projects) ? parsed.projects : {};
+    const previous = parsed.projects[cwd] && typeof parsed.projects[cwd] === 'object'
+        ? parsed.projects[cwd] : {};
+    parsed.projects[cwd] = {
+        ...previous,
+        hasTrustDialogAccepted: true,
+        allowedTools: Array.isArray(previous.allowedTools) ? previous.allowedTools : [],
+    };
+    fs.writeFileSync(file, `${JSON.stringify(parsed, null, 2)}\n`, { mode: 0o600 });
+    fs.chmodSync(file, 0o600);
+}
+
+function findTask(stateHome, needle) {
+    const tasks = listTaskRoots(stateHome);
+    const matches = tasks.filter((item) => item.task.taskId === needle || item.task.name === needle);
+    if (matches.length === 0) fail('MSC_TASK_NOT_FOUND');
+    if (matches.length > 1) fail('MSC_TASK_NAME_AMBIGUOUS');
+    return matches[0];
+}
+
+function printTask(task, extra = {}) {
+    const row = {
+        taskId: task.taskId,
+        name: task.name,
+        state: task.state,
+        profile: task.profileId,
+        model: task.model,
+        cwd: task.cwd,
+        shortId: task.native?.shortId ?? null,
+        relaySessionId: task.relay?.sessionId ?? null,
+        ...extra,
+    };
+    process.stdout.write(`${JSON.stringify(row)}\n`);
+}
+
+function commandStart(stateHome, options) {
+    const home = process.env.HOME;
+    const profiles = loadProfiles(options.profiles, home);
+    const profile = profiles.find((item) => item.id === options.profile);
+    if (!profile) fail('MSC_PROFILE_NOT_FOUND');
+    const cwd = path.resolve(options.cwd || process.cwd());
+    if (!isTrustedCwd(stateHome, profile.id, cwd)) {
+        fail('MSC_CWD_NOT_TRUSTED');
+    }
+    const model = options.model || profile.defaultModel;
+    if (!model) fail('MSC_MODEL_REQUIRED');
+    const claudePath = resolveClaudePath();
+    try {
+        assertClaudeCapabilities({ claudePath, env: process.env, cwd });
+    } catch (error) {
+        if (['unsupported_claude_version', 'CLAUDE_VERSION_FAILED', 'CLAUDE_VERSION_INVALID']
+            .includes(error.code)) {
+            fail('unsupported_claude_version');
+        }
+        throw error;
+    }
+    if (options.resume) {
+        const resumeEnv = {
+            HOME: process.env.HOME,
+            PATH: process.env.PATH || '/usr/local/bin:/usr/bin:/bin',
+            TMPDIR: process.env.TMPDIR || os.tmpdir(),
+            CLAUDE_CONFIG_DIR: managedConfigDir(stateHome, profile.id),
+        };
+        let agents;
+        try {
+            agents = listBackgroundAgents({ claudePath, env: resumeEnv, cwd });
+        } catch {
+            fail('MSC_RESUME_CHECK_FAILED');
+        }
+        if (agents.some((agent) => agent.kind === 'background'
+            && agent.sessionId === options.resume)) {
+            fail('MSC_RESUME_SESSION_RUNNING');
+        }
+    }
+    const name = options.name || newTaskName();
+    const taskId = newTaskId();
+    const { paths, task } = createTaskRoot({
+        stateHome,
+        taskId,
+        name,
+        cwd,
+        profileId: profile.id,
+        model,
+        profileConfigPath: options.profiles,
+    });
+    const env = managedEnv({ stateHome, profile, taskRoot: paths });
+    try {
+        const started = startManagedTask({
+            claudePath,
+            env,
+            cwd,
+            name,
+            model,
+            settingsPath: paths.hookSettings,
+            prompt: options.prompt,
+            resumeSessionId: options.resume || null,
+        });
+        task.native = {
+            shortId: started.shortId,
+            sessionId: options.resume || null,
+            pid: null,
+        };
+        task.state = 'starting';
+        writeTask(paths.taskFile, task);
+        printTask(task, { attach: `msc attach ${task.taskId}` });
+    } catch (error) {
+        task.state = 'failed';
+        task.reasonCode = error.code || 'BACKGROUND_START_FAILED';
+        task.reasonMessage = 'claude --bg failed';
+        writeTask(paths.taskFile, task);
+        throw error;
+    }
+}
+
+function commandTrust(stateHome, options) {
+    const profiles = loadProfiles(options.profiles, process.env.HOME);
+    const profile = profiles.find((item) => item.id === options.profile);
+    if (!profile) fail('MSC_PROFILE_NOT_FOUND');
+    const cwd = path.resolve(options.cwd || process.cwd());
+    trustCwd(stateHome, profile.id, cwd);
+    trustMarker(stateHome, profile.id, cwd);
+    process.stdout.write(`${JSON.stringify({ trusted: cwd, profile: profile.id })}\n`);
+}
+
+function commandList(stateHome, options) {
+    const tasks = listTaskRoots(stateHome).map((item) => item.task);
+    if (options.json) {
+        process.stdout.write(`${JSON.stringify({ tasks })}\n`);
+        return;
+    }
+    for (const task of tasks) printTask(task);
+}
+
+async function hookInbox(item) {
+    const url = item.task?.relay?.url;
+    if (typeof url !== 'string') return [];
+    const response = await fetch(`${url}/v1/hooks/inbox`, {
+        headers: { authorization: `Bearer ${item.hookToken}` },
+    });
+    if (!response.ok) return [];
+    const body = await response.json().catch(() => null);
+    return Array.isArray(body?.requests) ? body.requests : [];
+}
+
+async function commandInbox(stateHome, options) {
+    const rows = [];
+    for (const item of listTaskRoots(stateHome)) {
+        for (const request of await hookInbox(item)) {
+            rows.push({
+                taskId: item.task.taskId,
+                name: item.task.name,
+                requestId: request.requestId,
+                risk: request.risk,
+                tool: request.tool,
+                detail: request.action?.command || request.tool,
+                expiresAt: request.expiresAt,
+                allowedActions: request.allowedActions,
+            });
+        }
+    }
+    if (options.json) {
+        process.stdout.write(`${JSON.stringify({ requests: rows })}\n`);
+        return;
+    }
+    for (const row of rows) {
+        process.stdout.write(
+            `${row.requestId} ${row.risk} ${row.tool} ${row.name} ${row.expiresAt}\n`,
+        );
+    }
+}
+
+async function commandDecide(stateHome, positional) {
+    const requestId = positional[0];
+    const decision = positional[1];
+    if (!requestId || (decision !== 'allow' && decision !== 'deny')) {
+        fail('MSC_DECIDE_USAGE');
+    }
+    for (const item of listTaskRoots(stateHome)) {
+        const request = (await hookInbox(item)).find((entry) => entry.requestId === requestId);
+        if (!request) continue;
+        const url = item.task.relay.url;
+        const response = await fetch(
+            `${url}/v1/hooks/requests/${encodeURIComponent(requestId)}/decision`,
+            {
+                method: 'POST',
+                headers: {
+                    authorization: `Bearer ${item.hookToken}`,
+                    'content-type': 'application/json',
+                },
+                body: JSON.stringify({
+                    nonce: request.nonce,
+                    actionFingerprint: request.actionFingerprint,
+                    decision: decision === 'allow' ? 'allow_once' : 'deny',
+                }),
+            },
+        );
+        const body = await response.json().catch(() => null);
+        if (!response.ok) fail(`MSC_DECISION_FAILED_${response.status}`);
+        process.stdout.write(`${JSON.stringify(body)}\n`);
+        return;
+    }
+    fail('MSC_REQUEST_NOT_FOUND');
+}
+
+function commandStop(stateHome, options, positional) {
+    const { task, paths } = findTask(stateHome, positional[0]);
+    const profiles = loadProfiles(task.profileConfigPath, process.env.HOME);
+    const profile = profiles.find((item) => item.id === task.profileId);
+    if (!profile) fail('MSC_PROFILE_NOT_FOUND');
+    if (!task.native?.shortId) fail('MSC_NATIVE_SESSION_MISSING');
+    const env = managedEnv({ stateHome, profile, taskRoot: paths });
+    stopManagedTask({
+        claudePath: resolveClaudePath(),
+        env,
+        cwd: task.cwd,
+        shortId: task.native.shortId,
+    });
+    task.state = 'stopped';
+    task.reasonCode = 'stopped_by_user';
+    task.reasonMessage = 'Stopped from msc CLI';
+    writeTask(paths.taskFile, task);
+    printTask(task);
+}
+
+async function commandAttach(stateHome, positional) {
+    const { task, paths } = findTask(stateHome, positional[0]);
+    const profiles = loadProfiles(task.profileConfigPath, process.env.HOME);
+    const profile = profiles.find((item) => item.id === task.profileId);
+    if (!profile) fail('MSC_PROFILE_NOT_FOUND');
+    if (!task.native?.shortId) fail('MSC_NATIVE_SESSION_MISSING');
+    const env = managedEnv({ stateHome, profile, taskRoot: paths });
+    const presence = () => {
+        fs.writeFileSync(paths.presenceFile, `${JSON.stringify({
+            taskId: task.taskId,
+            pid: process.pid,
+            at: new Date().toISOString(),
+        })}\n`, { mode: 0o600 });
+        fs.chmodSync(paths.presenceFile, 0o600);
+    };
+    presence();
+    const heartbeat = setInterval(presence, 5000);
+    heartbeat.unref?.();
+    try {
+        const child = spawn(resolveClaudePath(), attachArgs(task.native.shortId), {
+            env,
+            cwd: task.cwd,
+            stdio: 'inherit',
+        });
+        const status = await new Promise((resolve, reject) => {
+            child.once('error', reject);
+            child.once('exit', (code, signal) => resolve(signal ? 1 : code ?? 1));
+        });
+        if (status !== 0) fail('MSC_ATTACH_FAILED');
+    } finally {
+        clearInterval(heartbeat);
+        try { fs.unlinkSync(paths.presenceFile); } catch { /* already gone */ }
+    }
+}
+
+function usage() {
+    process.stdout.write(`msc <start|trust|list|inbox|decide|stop|attach> [options]
+
+start   --profiles <file> --profile <id> [--model <model>] [--name <name>]
+        [--cwd <path>] [--resume <sessionId>] [--prompt <text>]
+trust   --profiles <file> --profile <id> [--cwd <path>]
+list    [--json]
+inbox   [--json]
+decide  <requestId> <allow|deny>
+stop    <taskId|name>
+attach  <taskId|name>
+
+Managed tasks keep running when the terminal closes. Starting with a prompt
+sends a model request; use a fake provider unless a real run was approved.
+`);
+}
+
+async function main() {
+    const [command, ...rest] = process.argv.slice(2);
+    const { options, positional } = parseArgs(rest);
+    const stateHome = resolveStateHome();
+    if (!command || command === '--help' || options.help) {
+        usage();
+        return;
+    }
+    if (command === 'start') return commandStart(stateHome, options);
+    if (command === 'trust') return commandTrust(stateHome, options);
+    if (command === 'list') return commandList(stateHome, options);
+    if (command === 'inbox') return commandInbox(stateHome, options);
+    if (command === 'decide') return commandDecide(stateHome, positional);
+    if (command === 'stop') return commandStop(stateHome, options, positional);
+    if (command === 'attach') return commandAttach(stateHome, positional);
+    fail('MSC_COMMAND_INVALID');
+}
+
+main().catch((error) => {
+    process.stderr.write(`${error.code || error.message}\n`);
+    process.exitCode = 1;
+});

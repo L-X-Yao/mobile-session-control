@@ -25,6 +25,7 @@ data class UiState(
     val providers: List<Provider> = emptyList(),
     val selectedProviderId: String? = null,
     val sessions: List<SessionInfo> = emptyList(),
+    val inbox: List<InboxItem> = emptyList(),
     val active: SessionInfo? = null,
     val events: List<MscEvent> = emptyList(),
     val questionSelections: Map<String, Set<String>> = emptyMap(),
@@ -103,6 +104,7 @@ class MscViewModel(application: Application) : AndroidViewModel(application) {
                     ?: throw IllegalStateException("token 失效，请重新配对")
                 val catalog = client.providers(base, token)
                 val sessions = client.sessions(base, token)
+                val inbox = client.inbox(base, token)
                 _state.update {
                     it.copy(
                         busy = false,
@@ -112,6 +114,7 @@ class MscViewModel(application: Application) : AndroidViewModel(application) {
                             catalog.providers,
                         ),
                         sessions = sessions,
+                        inbox = inbox,
                         status = "已配对 · ${sessions.size} 个会话",
                     )
                 }
@@ -171,10 +174,43 @@ class MscViewModel(application: Application) : AndroidViewModel(application) {
             _state.update { it.copy(error = "会话已关闭") }
             return
         }
-        if (store.sessionToken(session.sessionId) == null) {
-            _state.update { it.copy(error = "此会话缺少 client token，请从创建它的客户端打开") }
+        val stamp = store.sessionStamp(session.sessionId)
+        val due = stamp == null
+            || (session.kind == "managed" && tokenDue(System.currentTimeMillis(), stamp))
+        if (due) {
+            val base = store.baseUrl ?: return
+            val device = store.deviceToken ?: run {
+                _state.update { it.copy(error = "token 失效，请重新配对") }
+                return
+            }
+            if (session.kind != "managed") {
+                _state.update { it.copy(error = "此会话缺少 client token，请从创建它的客户端打开") }
+                return
+            }
+            _state.update { it.copy(busy = true, error = null, status = "领取任务 token") }
+            viewModelScope.launch(Dispatchers.IO) {
+                try {
+                    val issued = client.mintClientToken(base, device, session.sessionId)
+                    store.saveSessionToken(
+                        session.sessionId,
+                        issued.token,
+                        issued.ttlMs,
+                        System.currentTimeMillis(),
+                    )
+                    _state.update { it.copy(busy = false) }
+                    openReadySession(session)
+                } catch (error: Exception) {
+                    _state.update {
+                        it.copy(busy = false, error = error.message, status = "打开失败")
+                    }
+                }
+            }
             return
         }
+        openReadySession(session)
+    }
+
+    private fun openReadySession(session: SessionInfo) {
         pollJob?.cancel()
         _state.update {
             it.copy(
@@ -194,7 +230,7 @@ class MscViewModel(application: Application) : AndroidViewModel(application) {
         var lastSeq = 0L
         while (_state.value.screen == Screen.Chat && _state.value.active?.sessionId == sessionId) {
             try {
-                val token = tokens(base).sessionToken(sessionId)
+                val token = ensureSessionToken(base, sessionId)
                 if (token == null) {
                     _state.update {
                         it.copy(status = "token 失效，请重新配对", error = "token 失效，请重新配对")
@@ -214,10 +250,38 @@ class MscViewModel(application: Application) : AndroidViewModel(application) {
                                 "cancelled" -> "已停止"
                                 else -> "失败"
                             }
+                            "command-status" -> when (last.status) {
+                                "accepted" -> "已提交"
+                                "consumed" -> "已送达"
+                                "executed" -> "已执行"
+                                "failed" -> "操作失败"
+                                else -> "处理中"
+                            }
                             else -> "运行中"
                         }
                     }
-                    _state.update { it.copy(events = it.events + events, status = status) }
+                    val control = events.lastOrNull { it.type == "control-changed" }
+                    val resolved = events.filter {
+                        it.type == "request-status" &&
+                            it.status in setOf("decided", "consumed", "expired", "revoked")
+                    }.mapNotNull { it.requestId }
+                    _state.update {
+                        it.copy(
+                            events = it.events + events,
+                            status = status,
+                            decidedRequests = it.decidedRequests + resolved,
+                            active = if (control != null) {
+                                it.active?.copy(
+                                    controlOwner = control.owner,
+                                    controlRevision = control.revision
+                                        ?: (it.active?.controlRevision ?: 1L),
+                                    localPresent = control.localPresent ?: false,
+                                )
+                            } else {
+                                it.active
+                            },
+                        )
+                    }
                 }
             } catch (error: MscHttpException) {
                 if (error.status == 401 || error.status == 403) {
@@ -245,6 +309,10 @@ class MscViewModel(application: Application) : AndroidViewModel(application) {
         val base = store.baseUrl ?: return
         val text = current.input.trim()
         if (text.isEmpty()) return
+        if (session.localPresent) {
+            _state.update { it.copy(status = "电脑接管中，手机只读") }
+            return
+        }
         _state.update {
             it.copy(
                 input = "",
@@ -258,9 +326,9 @@ class MscViewModel(application: Application) : AndroidViewModel(application) {
         }
         viewModelScope.launch(Dispatchers.IO) {
             try {
-                val token = tokens(base).sessionToken(session.sessionId)
+                val token = ensureSessionToken(base, session.sessionId)
                     ?: throw IllegalStateException("token 失效，请重新配对")
-                client.sendMessage(base, token, session.sessionId, text)
+                client.sendMessage(base, token, session.sessionId, text, session.controlRevision)
             } catch (error: Exception) {
                 _state.update { it.copy(status = "发送失败：${error.message}") }
             }
@@ -273,12 +341,20 @@ class MscViewModel(application: Application) : AndroidViewModel(application) {
         val requestId = event.requestId ?: return
         viewModelScope.launch(Dispatchers.IO) {
             try {
-                val token = tokens(base).sessionToken(session.sessionId)
+                val token = ensureSessionToken(base, session.sessionId)
                     ?: throw IllegalStateException("token 失效，请重新配对")
-                client.permissionDecision(base, token, session.sessionId, requestId, decision)
+                client.permissionDecision(
+                    base,
+                    token,
+                    session.sessionId,
+                    requestId,
+                    decision,
+                    event.nonce,
+                    event.actionFingerprint,
+                )
                 _state.update {
                     it.copy(
-                        status = if (decision == "allow") "已允许" else "已拒绝",
+                        status = "已提交，等待执行",
                         decidedRequests = it.decidedRequests + requestId,
                     )
                 }
@@ -319,12 +395,12 @@ class MscViewModel(application: Application) : AndroidViewModel(application) {
         }
         viewModelScope.launch(Dispatchers.IO) {
             try {
-                val token = tokens(base).sessionToken(session.sessionId)
+                val token = ensureSessionToken(base, session.sessionId)
                     ?: throw IllegalStateException("token 失效，请重新配对")
                 client.questionAnswer(base, token, session.sessionId, requestId, answers)
                 _state.update {
                     it.copy(
-                        status = "已提交回答",
+                        status = "回答已提交，等待执行",
                         questionSelections = emptyMap(),
                         decidedRequests = it.decidedRequests + requestId,
                     )
@@ -340,10 +416,10 @@ class MscViewModel(application: Application) : AndroidViewModel(application) {
         val base = store.baseUrl ?: return
         viewModelScope.launch(Dispatchers.IO) {
             try {
-                val token = tokens(base).sessionToken(session.sessionId)
+                val token = ensureSessionToken(base, session.sessionId)
                     ?: throw IllegalStateException("token 失效，请重新配对")
                 client.stop(base, token, session.sessionId)
-                _state.update { it.copy(status = "已发送 Stop") }
+                _state.update { it.copy(status = "Stop 已提交") }
             } catch (error: Exception) {
                 _state.update { it.copy(error = error.message) }
             }
@@ -355,7 +431,7 @@ class MscViewModel(application: Application) : AndroidViewModel(application) {
         val base = store.baseUrl ?: return
         viewModelScope.launch(Dispatchers.IO) {
             try {
-                val token = tokens(base).sessionToken(session.sessionId)
+                val token = ensureSessionToken(base, session.sessionId)
                     ?: throw IllegalStateException("token 失效，请重新配对")
                 client.close(base, token, session.sessionId)
                 backToSessions()
@@ -363,6 +439,20 @@ class MscViewModel(application: Application) : AndroidViewModel(application) {
                 _state.update { it.copy(error = error.message) }
             }
         }
+    }
+
+    private fun ensureSessionToken(base: String, sessionId: String): String? {
+        val keeper = tokens(base)
+        keeper.sessionToken(sessionId)?.let { return it }
+        val device = keeper.deviceToken() ?: return null
+        val issued = client.mintClientToken(base, device, sessionId)
+        store.saveSessionToken(
+            sessionId,
+            issued.token,
+            issued.ttlMs,
+            System.currentTimeMillis(),
+        )
+        return issued.token
     }
 
     private fun tokens(base: String): TokenKeeper {

@@ -35,6 +35,12 @@ android {
     }
 
     buildTypes {
+        debug {
+            // Keep test builds off the production package so a staging phone
+            // test cannot overwrite the paired release app or its history.
+            applicationIdSuffix = ".staging"
+            versionNameSuffix = "-staging"
+        }
         release {
             isMinifyEnabled = true
             proguardFiles(

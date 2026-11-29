@@ -286,6 +286,12 @@ private fun SessionsScreen(state: UiState, model: MscViewModel) {
             ProviderPicker(state, model)
             Spacer(Modifier.height(12.dp))
             LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                items(state.inbox, key = { it.itemId }) { item ->
+                    InboxCard(item) {
+                        state.sessions.firstOrNull { it.sessionId == item.relaySessionId }
+                            ?.let(model::openSession)
+                    }
+                }
                 items(state.sessions, key = { it.sessionId }) { session ->
                     SessionCard(session, state, model)
                 }
@@ -337,6 +343,25 @@ private fun ProviderPicker(state: UiState, model: MscViewModel) {
 }
 
 @Composable
+private fun InboxCard(item: InboxItem, onClick: () -> Unit) {
+    Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.secondaryContainer)) {
+        Row(
+            modifier = Modifier.padding(14.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text("需要我：${item.taskName}", fontWeight = FontWeight.SemiBold)
+                Text(
+                    item.risk?.let { "${item.kind} · $it" } ?: item.kind,
+                    style = MaterialTheme.typography.bodySmall,
+                )
+            }
+            Button(onClick = onClick) { Text("查看") }
+        }
+    }
+}
+
+@Composable
 private fun SessionCard(session: SessionInfo, state: UiState, model: MscViewModel) {
     val provider = state.providers.firstOrNull { it.id == session.providerId }
     Card(
@@ -349,13 +374,16 @@ private fun SessionCard(session: SessionInfo, state: UiState, model: MscViewMode
         ) {
             Column(modifier = Modifier.weight(1f)) {
                 Text(
-                    provider?.label ?: session.providerId,
+                    session.name ?: provider?.label ?: session.providerId,
                     fontWeight = FontWeight.SemiBold,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
                 Text(
-                    "${session.sessionId.take(12)} · ${session.eventCount} events" +
+                    (session.profile ?: session.providerId) +
+                        (session.state?.let { " · $it" } ?: "") +
+                        (session.controlOwner?.let { " · $it" } ?: "") +
+                        " · ${session.eventCount} events" +
                         if (session.closed) " · 已关闭" else "",
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     style = MaterialTheme.typography.bodySmall,
@@ -471,9 +499,26 @@ private fun Bubble(text: String, user: Boolean) {
 @Composable
 private fun ApprovalCard(event: MscEvent, state: UiState, model: MscViewModel) {
     val decided = event.requestId?.let { it in state.decidedRequests } == true
+    val hasActions = event.allowedActions.isNotEmpty()
+    val local = state.active?.localPresent == true
+    val phonePinned = event.pinnedOwner == "phone"
+    val canAllow = !decided && (!hasActions || "allow_once" in event.allowedActions)
+    val canDeny = !decided && (!hasActions || "deny" in event.allowedActions)
     Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
         Column(modifier = Modifier.padding(14.dp)) {
             Text("需要审批：${event.tool ?: "unknown"}", fontWeight = FontWeight.SemiBold)
+            event.risk?.let {
+                Spacer(Modifier.height(4.dp))
+                Text("风险：$it", style = MaterialTheme.typography.bodySmall)
+            }
+            event.pinnedOwner?.let {
+                Text("决策方：$it", style = MaterialTheme.typography.bodySmall)
+            }
+            if (local && !phonePinned) {
+                Text("电脑接管中，手机只读", style = MaterialTheme.typography.bodySmall)
+            } else if (local && phonePinned) {
+                Text("此卡在电脑接管前已发给手机，仍可处理", style = MaterialTheme.typography.bodySmall)
+            }
             event.detail?.let {
                 Spacer(Modifier.height(8.dp))
                 Text(it, style = MaterialTheme.typography.bodySmall)
@@ -482,15 +527,23 @@ private fun ApprovalCard(event: MscEvent, state: UiState, model: MscViewModel) {
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Button(
                     onClick = { model.decide(event, "allow") },
-                    enabled = !decided,
-                ) { Text(if (decided) "已处理" else "允许") }
+                    enabled = canAllow,
+                ) {
+                    Text(
+                        when {
+                            decided -> "已处理"
+                            canAllow -> "允许"
+                            else -> "需电脑批准"
+                        },
+                    )
+                }
                 Button(
                     onClick = { model.decide(event, "deny") },
-                    enabled = !decided,
+                    enabled = canDeny,
                     colors = ButtonDefaults.buttonColors(
                         containerColor = MaterialTheme.colorScheme.error,
                     ),
-                ) { Text("拒绝") }
+                ) { Text(if (canDeny) "拒绝" else "需电脑处理") }
             }
         }
     }

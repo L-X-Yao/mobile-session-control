@@ -7,6 +7,7 @@ import java.io.InputStreamReader
 import java.net.HttpURLConnection
 import java.net.URL
 import java.nio.charset.StandardCharsets
+import java.util.UUID
 
 data class Provider(
     val id: String,
@@ -24,9 +25,30 @@ data class SessionInfo(
     val closed: Boolean,
     val pendingKind: String?,
     val eventCount: Int,
+    val kind: String = "standard",
+    val taskId: String? = null,
+    val name: String? = null,
+    val state: String? = null,
+    val profile: String? = null,
+    val model: String? = null,
+    val controlOwner: String? = null,
+    val controlRevision: Long = 1,
+    val localPresent: Boolean = false,
+    val updatedAt: String? = null,
 )
 
 data class IssuedToken(val token: String, val ttlMs: Long)
+
+data class InboxItem(
+    val itemId: String,
+    val kind: String,
+    val relaySessionId: String,
+    val requestId: String?,
+    val status: String,
+    val taskName: String,
+    val risk: String?,
+    val allowedActions: List<String>,
+)
 
 data class ProviderCatalog(val providers: List<Provider>, val tokenTtlMs: Long)
 
@@ -40,6 +62,17 @@ data class MscEvent(
     val status: String? = null,
     val error: String? = null,
     val questions: JSONArray? = null,
+    val nonce: String? = null,
+    val actionFingerprint: String? = null,
+    val risk: String? = null,
+    val pinnedOwner: String? = null,
+    val allowedActions: List<String> = emptyList(),
+    val expiresAt: String? = null,
+    val owner: String? = null,
+    val localPresent: Boolean? = null,
+    val revision: Long? = null,
+    val decision: String? = null,
+    val commandId: String? = null,
 )
 
 class MscHttpException(val status: Int, message: String) : Exception(message)
@@ -84,12 +117,59 @@ internal class MscClient : TokenRenewalClient {
             SessionInfo(
                 sessionId = item.optString("sessionId"),
                 providerId = provider?.optString("id") ?: "unknown",
-                providerLabel = provider?.optString("id") ?: "unknown",
+                providerLabel = item.optString("name").ifEmpty {
+                    item.optString("profile").ifEmpty { provider?.optString("id") ?: "unknown" }
+                },
                 closed = item.optBoolean("closed", false),
                 pendingKind = item.optString("pendingKind").ifEmpty { null },
                 eventCount = item.optInt("eventCount", 0),
+                kind = item.optString("kind", "standard"),
+                taskId = item.optString("taskId").ifEmpty { null },
+                name = item.optString("name").ifEmpty { null },
+                state = item.optString("state").ifEmpty { null },
+                profile = item.optJSONObject("profile")?.optString("id")?.ifEmpty { null }
+                    ?: item.optString("profileId").ifEmpty { null }
+                    ?: item.optString("profile").ifEmpty { null },
+                model = item.optString("model").ifEmpty { null },
+                controlOwner = item.optJSONObject("control")?.optString("owner")?.ifEmpty { null },
+                controlRevision = item.optJSONObject("control")?.optLong("revision", 1) ?: 1,
+                localPresent = item.optJSONObject("control")?.optBoolean("localPresent", false) ?: false,
+                updatedAt = item.optString("updatedAt").ifEmpty { null },
             )
         }
+    }
+
+    fun inbox(baseUrl: String, token: String): List<InboxItem> {
+        val response = request(baseUrl, "/v1/inbox", token, "GET", null)
+        val array = response.optJSONArray("items") ?: JSONArray()
+        return (0 until array.length()).map { index ->
+            val item = array.getJSONObject(index)
+            val task = item.optJSONObject("task")
+            InboxItem(
+                itemId = item.optString("itemId"),
+                kind = item.optString("kind"),
+                relaySessionId = item.optString("relaySessionId"),
+                requestId = item.optString("requestId").ifEmpty { null },
+                status = item.optString("status"),
+                taskName = task?.optString("name").orEmpty().ifEmpty { "task" },
+                risk = item.optJSONObject("payload")?.optString("risk")?.ifEmpty { null },
+                allowedActions = item.optJSONArray("allowedActions")?.let { actions ->
+                    (0 until actions.length()).map { action -> actions.optString(action) }
+                } ?: emptyList(),
+            )
+        }
+    }
+
+    fun mintClientToken(baseUrl: String, token: String, sessionId: String): IssuedToken {
+        val response = request(
+            baseUrl,
+            "/v1/sessions/$sessionId/client-token",
+            token,
+            "POST",
+            null,
+        )
+        val minted = response.optString("clientToken").ifEmpty { error("invalid_client_token") }
+        return IssuedToken(minted, response.optLong("tokenTtlMs", 0))
     }
 
     fun createSession(
@@ -138,17 +218,41 @@ internal class MscClient : TokenRenewalClient {
                 status = item.optString("status").ifEmpty { null },
                 error = item.optString("error").ifEmpty { null },
                 questions = item.optJSONArray("questions"),
+                nonce = item.optString("nonce").ifEmpty { null },
+                actionFingerprint = item.optString("actionFingerprint").ifEmpty { null },
+                risk = item.optString("risk").ifEmpty { null },
+                pinnedOwner = item.optString("pinnedOwner").ifEmpty { null },
+                allowedActions = item.optJSONArray("allowedActions")?.let { array ->
+                    (0 until array.length()).map { index -> array.optString(index) }
+                } ?: emptyList(),
+                expiresAt = item.optString("expiresAt").ifEmpty { null },
+                owner = item.optString("owner").ifEmpty { null },
+                localPresent = if (item.has("localPresent")) item.optBoolean("localPresent") else null,
+                revision = if (item.has("revision")) item.optLong("revision") else null,
+                decision = item.optString("decision").ifEmpty { null },
+                commandId = item.optString("commandId").ifEmpty { null },
             )
         }
     }
 
-    fun sendMessage(baseUrl: String, token: String, sessionId: String, content: String) {
+    fun sendMessage(
+        baseUrl: String,
+        token: String,
+        sessionId: String,
+        content: String,
+        expectedRevision: Long,
+    ) {
         request(
             baseUrl,
             "/v1/sessions/$sessionId/messages",
             token,
             "POST",
-            JSONObject().put("content", content),
+            JSONObject()
+                .put("commandId", UUID.randomUUID().toString())
+                .put("type", "message")
+                .put("relaySessionId", sessionId)
+                .put("payload", JSONObject().put("content", content))
+                .put("expectedRevision", expectedRevision),
         )
     }
 
@@ -158,16 +262,25 @@ internal class MscClient : TokenRenewalClient {
         sessionId: String,
         requestId: String,
         decision: String,
+        nonce: String? = null,
+        actionFingerprint: String? = null,
     ) {
+        val payload = JSONObject()
+            .put("requestId", requestId)
+            .put("decision", decision)
+        if (nonce != null) payload.put("nonce", nonce)
+        if (actionFingerprint != null) payload.put("actionFingerprint", actionFingerprint)
+        val body = JSONObject()
+            .put("commandId", UUID.randomUUID().toString())
+            .put("type", "permission-decision")
+            .put("relaySessionId", sessionId)
+            .put("payload", payload)
         request(
             baseUrl,
             "/v1/sessions/$sessionId/commands",
             token,
             "POST",
-            JSONObject()
-                .put("type", "permission-decision")
-                .put("requestId", requestId)
-                .put("decision", decision),
+            body,
         )
     }
 
@@ -204,9 +317,15 @@ internal class MscClient : TokenRenewalClient {
             token,
             "POST",
             JSONObject()
+                .put("commandId", UUID.randomUUID().toString())
                 .put("type", "question-answer")
-                .put("requestId", requestId)
-                .put("answers", answers),
+                .put("relaySessionId", sessionId)
+                .put(
+                    "payload",
+                    JSONObject()
+                        .put("requestId", requestId)
+                        .put("answers", answers),
+                ),
         )
     }
 
@@ -216,7 +335,11 @@ internal class MscClient : TokenRenewalClient {
             "/v1/sessions/$sessionId/commands",
             token,
             "POST",
-            JSONObject().put("type", "stop"),
+            JSONObject()
+                .put("commandId", UUID.randomUUID().toString())
+                .put("type", "stop")
+                .put("relaySessionId", sessionId)
+                .put("payload", JSONObject()),
         )
     }
 
