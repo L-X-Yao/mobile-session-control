@@ -758,6 +758,13 @@ export async function createRelay({
             return;
         }
 
+        if (parts.length === 2 && parts[0] === 'v1' && parts[1] === 'inbox'
+            && req.method === 'GET') {
+            if (!sendAuthError(res, tokenEntry(bearerToken(req)), ['pair', 'manager'])) return;
+            sendJson(res, 200, { items: buildInbox(), tokenTtlMs });
+            return;
+        }
+
         if (parts[0] === 'v1' && parts[1] === 'hooks' && parts[2] === 'requests') {
             const hookToken = bearerToken(req);
             if (parts.length === 3 && req.method === 'POST') {
@@ -838,6 +845,20 @@ export async function createRelay({
                     closedAt: session.closedAt,
                     pendingPermission: session.pendingPermission,
                     pendingKind: session.pendingKind,
+                    kind: session.kind,
+                    taskId: session.taskId,
+                    name: session.managedName,
+                    profile: session.managedProfileId,
+                    model: session.managedModel,
+                    state: session.managedState,
+                    reasonCode: session.managedReasonCode,
+                    reasonMessage: session.managedReasonMessage,
+                    control: {
+                        owner: session.controlOwner,
+                        revision: session.controlRevision,
+                        localPresent: session.localPresent,
+                    },
+                    updatedAt: session.managedUpdatedAt,
                     messageCount: session.messages.length,
                     eventCount: session.events.length,
                     lastMessageSeq: session.messages.at(-1)?.seq ?? 0,
@@ -883,6 +904,16 @@ export async function createRelay({
                 kind: 'standard',
                 taskId: null,
                 managedCwd: null,
+                managedName: null,
+                managedProfileId: null,
+                managedModel: null,
+                controlOwner: null,
+                controlRevision: 1,
+                localPresent: false,
+                managedState: 'starting',
+                managedReasonCode: null,
+                managedReasonMessage: null,
+                managedUpdatedAt: null,
                 messages: [],
                 events: [],
                 commands: [],
@@ -922,6 +953,38 @@ export async function createRelay({
             sendJson(res, 404, { error: 'not_found' });
             return;
         }
+
+        if (parts.length === 4 && parts[3] === 'client-token' && req.method === 'POST') {
+            const entry = tokenEntry(bearerToken(req));
+            if (!sendAuthError(res, entry, ['pair'])) return;
+            const session = sessions.get(parts[2]);
+            if (!session) {
+                sendJson(res, 404, { error: 'session_not_found' });
+                return;
+            }
+            if (session.kind !== 'managed') {
+                sendJson(res, 403, { error: 'task_not_managed' });
+                return;
+            }
+            if (session.closedAt) {
+                sendJson(res, 409, { error: 'session_closed' });
+                return;
+            }
+            const issuedAt = tokenTtlMs > 0 ? entry.issuedAt : Date.now();
+            const token = crypto.randomBytes(24).toString('hex');
+            tokens.set(token, { role: 'client', sessionId: session.id, issuedAt });
+            if (!Array.isArray(session.mintedClientTokens)) session.mintedClientTokens = [];
+            session.mintedClientTokens.push(token);
+            persist();
+            sendJson(res, 200, {
+                relaySessionId: session.id,
+                clientToken: token,
+                expiresAt: tokenTtlMs > 0
+                    ? new Date(issuedAt + tokenTtlMs).toISOString() : null,
+            });
+            return;
+        }
+
         // Authenticate before the session lookup so an unauthenticated caller
         // cannot use 404-vs-403 to probe for session existence.
         const authEntry = tokenEntry(bearerToken(req));
@@ -941,6 +1004,44 @@ export async function createRelay({
             return true;
         };
 
+        if (parts.length === 4 && parts[3] === 'control' && req.method === 'POST') {
+            if (!authorizeSession('client')) return;
+            if (session.kind !== 'managed') {
+                sendJson(res, 403, { error: 'task_not_managed' });
+                return;
+            }
+            const body = await readBodyOrRespond(req, res);
+            if (!body) return;
+            const owner = body?.payload?.owner ?? body.owner;
+            const expectedRevision = body.expectedRevision ?? body.revision;
+            if (owner !== 'computer' && owner !== 'phone' && owner !== 'none') {
+                sendJson(res, 400, { error: 'invalid_control_owner' });
+                return;
+            }
+            if (!Number.isSafeInteger(expectedRevision)) {
+                sendJson(res, 400, { error: 'invalid_control_revision' });
+                return;
+            }
+            if (owner === 'phone' && session.localPresent) {
+                sendJson(res, 403, { error: 'control_denied' });
+                return;
+            }
+            if (expectedRevision !== session.controlRevision) {
+                sendJson(res, 409, { error: 'control_revision_stale' });
+                return;
+            }
+            const binding = hookStore.setOwner(session.id, owner);
+            session.controlOwner = owner;
+            session.controlRevision = binding.revision;
+            persist();
+            sendJson(res, 200, {
+                owner: session.controlOwner,
+                revision: session.controlRevision,
+                localPresent: session.localPresent,
+            });
+            return;
+        }
+
         if (parts.length === 3 && req.method === 'GET') {
             if (!authorizeSession('client')) return;
             sendJson(res, 200, {
@@ -951,6 +1052,20 @@ export async function createRelay({
                 closedAt: session.closedAt,
                 pendingPermission: session.pendingPermission,
                 pendingKind: session.pendingKind,
+                kind: session.kind,
+                taskId: session.taskId,
+                name: session.managedName,
+                profile: session.managedProfileId,
+                model: session.managedModel,
+                state: session.managedState,
+                reasonCode: session.managedReasonCode,
+                reasonMessage: session.managedReasonMessage,
+                control: {
+                    owner: session.controlOwner,
+                    revision: session.controlRevision,
+                    localPresent: session.localPresent,
+                },
+                updatedAt: session.managedUpdatedAt,
                 messageCount: session.messages.length,
                 eventCount: session.events.length,
                 commandCount: session.commands.length,
@@ -1282,7 +1397,84 @@ export async function createRelay({
         sendJson(res, 404, { error: 'not_found' });
     }
 
-    function registerManagedTask({ sessionId, taskId, hookToken, cwd, owner = 'phone' }) {
+    function managedTaskInfo(session) {
+        return {
+            name: session.managedName || session.taskId || session.id,
+            project: session.managedCwd || null,
+            profile: session.managedProfileId || session.provider?.id || null,
+            model: session.managedModel || session.provider?.model || null,
+        };
+    }
+
+    function buildInbox() {
+        const items = [];
+        for (const session of sessions.values()) {
+            if (session.kind !== 'managed' || session.closedAt) continue;
+            const pending = session.events.find((event) => (
+                event.type === 'permission-request' || event.type === 'question-request'
+            ) && event.requestId === session.pendingPermission);
+            if (pending) {
+                items.push({
+                    itemId: `inb_${pending.requestId}`,
+                    kind: pending.type === 'question-request' ? 'question' : 'approval',
+                    relaySessionId: session.id,
+                    taskId: session.taskId,
+                    requestId: pending.requestId,
+                    turnId: null,
+                    eventId: null,
+                    status: 'pending',
+                    blockedAt: pending.at,
+                    createdAt: pending.at,
+                    expiresAt: pending.expiresAt ?? null,
+                    task: managedTaskInfo(session),
+                    payload: {
+                        summary: pending.detail || pending.tool || 'Decision required',
+                        risk: pending.risk || null,
+                        tool: pending.tool || null,
+                        nonce: pending.nonce || null,
+                        actionFingerprint: pending.actionFingerprint || null,
+                        questions: pending.questions || null,
+                    },
+                    allowedActions: pending.allowedActions || [],
+                    dedupeKey: `request:${pending.requestId}`,
+                });
+            }
+            const lastTurn = [...session.events].reverse().find((event) => event.type === 'turn-end');
+            if (lastTurn && (lastTurn.status === 'completed' || lastTurn.status === 'failed')) {
+                const kind = lastTurn.status === 'failed' ? 'failure' : 'completion';
+                items.push({
+                    itemId: `evt_${session.id}_${lastTurn.seq}`,
+                    kind,
+                    relaySessionId: session.id,
+                    taskId: session.taskId,
+                    requestId: null,
+                    turnId: null,
+                    eventId: `evt-${lastTurn.seq}`,
+                    status: 'event',
+                    blockedAt: null,
+                    createdAt: lastTurn.at,
+                    expiresAt: null,
+                    task: managedTaskInfo(session),
+                    payload: { summary: lastTurn.error || lastTurn.status, risk: null, tool: null },
+                    allowedActions: ['open'],
+                    dedupeKey: `${kind}:${session.id}:${lastTurn.seq}`,
+                });
+            }
+        }
+        items.sort((a, b) => {
+            const aPending = a.status === 'pending';
+            const bPending = b.status === 'pending';
+            if (aPending !== bPending) return aPending ? -1 : 1;
+            if (aPending) return String(a.blockedAt).localeCompare(String(b.blockedAt));
+            return String(b.createdAt).localeCompare(String(a.createdAt));
+        });
+        return items;
+    }
+
+    function registerManagedTask({
+        sessionId, taskId, hookToken, cwd, owner = 'phone',
+        name = null, profileId = null, model = null,
+    }) {
         const session = sessions.get(sessionId);
         if (!session) throw new Error('session_not_found');
         if (session.kind === 'managed') throw new Error('TASK_ALREADY_REGISTERED');
@@ -1293,8 +1485,27 @@ export async function createRelay({
         session.kind = 'managed';
         session.taskId = taskId;
         session.managedCwd = cwd;
+        session.managedName = name;
+        session.managedProfileId = profileId;
+        session.managedModel = model;
+        session.controlOwner = owner;
+        session.controlRevision = 1;
+        session.localPresent = false;
+        session.managedState = 'starting';
+        session.managedUpdatedAt = new Date().toISOString();
         persist();
         return binding;
+    }
+
+    function setManagedState(sessionId, { state, reasonCode = null, reasonMessage = null }) {
+        const session = sessions.get(sessionId);
+        if (!session || session.kind !== 'managed') return false;
+        session.managedState = state;
+        session.managedReasonCode = reasonCode;
+        session.managedReasonMessage = reasonMessage;
+        session.managedUpdatedAt = new Date().toISOString();
+        persist();
+        return true;
     }
 
     function sendHookFailure(res, error) {
@@ -1339,6 +1550,8 @@ export async function createRelay({
         session.pendingPermission = request.requestId;
         session.pendingKind = 'permission';
         session.seenPermissions.add(request.requestId);
+        session.managedState = 'waiting_approval';
+        session.managedUpdatedAt = new Date().toISOString();
         notifyPush({
             type: 'approval',
             kind: 'permission',
@@ -1370,6 +1583,8 @@ export async function createRelay({
             if (body.error !== undefined) event.error = String(body.error).slice(0, 200);
             session.pendingPermission = null;
             session.pendingKind = null;
+            session.managedState = body.status === 'completed' ? 'completed' : 'failed';
+            session.managedUpdatedAt = new Date().toISOString();
         }
         session.nextEventSeq += 1;
         if (body.eventId !== undefined) session.eventsById.set(body.eventId, event.seq);
@@ -1388,6 +1603,8 @@ export async function createRelay({
         if (!session) return;
         session.pendingPermission = null;
         session.pendingKind = null;
+        if (session.managedState === 'waiting_approval') session.managedState = 'running';
+        session.managedUpdatedAt = new Date().toISOString();
         schedulePersist();
     }
 
@@ -1414,6 +1631,7 @@ export async function createRelay({
         get providerCatalog() { return normalizeProviderCatalog(providerSource()); },
         sessions,
         registerManagedTask,
+        setManagedState,
         appendManagedEvent,
         stateFile,
         get pairingConsumed() { return pairingConsumed; },

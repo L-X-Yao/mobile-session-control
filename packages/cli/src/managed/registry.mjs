@@ -23,6 +23,7 @@ export class ManagedRegistry {
         fetchImpl = globalThis.fetch,
         listAgents = listBackgroundAgents,
         appendEvent = null,
+        updateState = null,
         scanMs = 2000,
         staleStartMs = 30000,
         onLog = () => {},
@@ -47,6 +48,7 @@ export class ManagedRegistry {
         this.fetchImpl = fetchImpl;
         this.listAgents = listAgents;
         this.appendEvent = appendEvent;
+        this.updateState = updateState;
         this.transcripts = new Map();
         this.scanMs = scanMs;
         this.staleStartMs = staleStartMs;
@@ -83,6 +85,9 @@ export class ManagedRegistry {
             taskId: task.taskId,
             hookToken: taskRoot.hookToken,
             cwd: task.cwd,
+            name: task.name,
+            profileId: task.profileId,
+            model: task.model,
         });
         setRelayBinding(taskRoot.paths.taskFile, {
             url: this.relayUrl,
@@ -230,6 +235,14 @@ export class ManagedRegistry {
                         relay = await this.ensureRelay(reconciled.task, reconciled);
                         reconciled.task.relay = relay;
                         this.onLog(`managed task ${reconciled.task.taskId} bound to ${relay.sessionId}`);
+                    }
+                    if (this.updateState && reconciled.task.relay?.sessionId) {
+                        this.updateState({
+                            sessionId: reconciled.task.relay.sessionId,
+                            state: reconciled.task.state,
+                            reasonCode: reconciled.task.reasonCode || null,
+                            reasonMessage: reconciled.task.reasonMessage || null,
+                        });
                     }
                     this.ingestTranscript(reconciled.task, reconciled.env);
                     results.push({

@@ -247,6 +247,101 @@ test('pending hook state survives a relay restart', async (t) => {
     assert.equal(consumed.body.decision, 'allow_once');
 });
 
+test('managed API: client token, inbox and control', async (t) => {
+    const { relay, cwd, sessionId, hookToken } = await setup(t);
+    const created = await json(`${relay.url}/v1/hooks/requests`, {
+        method: 'POST',
+        headers: {
+            authorization: `Bearer ${hookToken}`,
+            'content-type': 'application/json',
+        },
+        body: JSON.stringify(hookBody(sessionId, {
+            action: { file_path: path.join(cwd, 'a.txt') },
+            nonce: 's'.repeat(16),
+        })),
+    });
+    assert.equal(created.status, 201);
+
+    const inbox = await json(`${relay.url}/v1/inbox`, {
+        headers: { authorization: `Bearer ${relay.pairToken}` },
+    });
+    assert.equal(inbox.status, 200);
+    const item = inbox.body.items.find((entry) => entry.requestId === created.body.requestId);
+    assert.equal(item.kind, 'approval');
+    assert.equal(item.taskId, 'tsk_abcdef0123456789');
+    assert.equal(item.task.name, 'tsk_abcdef0123456789');
+    assert.equal(item.status, 'pending');
+    assert.ok(item.allowedActions.includes('allow_once'));
+
+    const minted = await json(`${relay.url}/v1/sessions/${sessionId}/client-token`, {
+        method: 'POST',
+        headers: { authorization: `Bearer ${relay.pairToken}` },
+    });
+    assert.equal(minted.status, 200);
+    assert.equal(minted.body.relaySessionId, sessionId);
+    assert.match(minted.body.clientToken, /^[a-f0-9]{48}$/);
+
+    const detail = await json(`${relay.url}/v1/sessions/${sessionId}`, {
+        headers: { authorization: `Bearer ${minted.body.clientToken}` },
+    });
+    assert.equal(detail.status, 200);
+    assert.equal(detail.body.kind, 'managed');
+    assert.equal(detail.body.state, 'waiting_approval');
+
+    const control = await json(`${relay.url}/v1/sessions/${sessionId}/control`, {
+        method: 'POST',
+        headers: {
+            authorization: `Bearer ${minted.body.clientToken}`,
+            'content-type': 'application/json',
+        },
+        body: JSON.stringify({ owner: 'computer', expectedRevision: 1 }),
+    });
+    assert.equal(control.status, 200);
+    assert.equal(control.body.owner, 'computer');
+    assert.equal(control.body.revision, 2);
+
+    const second = await json(`${relay.url}/v1/hooks/requests`, {
+        method: 'POST',
+        headers: {
+            authorization: `Bearer ${hookToken}`,
+            'content-type': 'application/json',
+        },
+        body: JSON.stringify(hookBody(sessionId, {
+            action: { file_path: path.join(cwd, 'b.txt') },
+            toolUseId: 'toolu_2',
+            nonce: 't'.repeat(16),
+        })),
+    });
+    assert.equal(second.status, 201);
+    assert.deepEqual(second.body.allowedActions, ['stop', 'handoff']);
+});
+
+test('client-token mint refuses a standard session', async (t) => {
+    const relay = await createRelay({ port: 0 });
+    t.after(() => relay.close());
+    const created = await json(`${relay.url}/v1/sessions`, {
+        method: 'POST',
+        headers: {
+            authorization: `Bearer ${relay.managerToken}`,
+            'content-type': 'application/json',
+        },
+        body: JSON.stringify({
+            provider: {
+                id: 'native-test',
+                model: 'test-model',
+                effort: 'low',
+                transport: 'anthropic-compatible-sse',
+            },
+        }),
+    });
+    const minted = await json(`${relay.url}/v1/sessions/${created.body.sessionId}/client-token`, {
+        method: 'POST',
+        headers: { authorization: `Bearer ${relay.pairToken}` },
+    });
+    assert.equal(minted.status, 403);
+    assert.equal(minted.body.error, 'task_not_managed');
+});
+
 test('hook routes reject a bad token and do not expose nonce to a wrong session', async (t) => {
     const { relay, cwd, sessionId, hookToken } = await setup(t);
     const bad = await json(`${relay.url}/v1/hooks/requests`, {
