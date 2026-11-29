@@ -121,6 +121,16 @@ Parent decision body:
 - The parent's own request IDs are never accepted as targets
   (`request_not_child`).
 
+Parent control hook classification: only in the parent task, the exact
+executable `msc` with the documented `group inbox`, `group show`,
+`group decide` or `group stop-child` argv is allowed in the parent control
+channel without a second computer approval. The argv must be a single command
+with no shell metacharacters, chaining or undocumented flags. The relay still
+validates the group token, child binding, nonce/fingerprint, revision and
+audit. In a child or unknown task, any `msc` control command remains
+`trust_boundary`/computer-only. `group create/add/pause/resume/close` are
+computer-only and never auto-allowed for the parent model.
+
 Parent inbox is authoritative. The registry writes `[MSC] dec_<id> pending` to
 the parent attach PTY as a best-effort wake; the wake does not mark consumed.
 If the parent is busy, wait up to 90 seconds; if stopped/unavailable, escalate
@@ -342,6 +352,10 @@ revocation and close are terminal and never become allow.
 21. Group token rotation on parent restart invalidates the old token.
 22. Inbox terminal items are bounded; decisions and commands dedupe before
     timeout/revision checks.
+23. Parent `msc group decide` needs no second computer approval, reaches the
+    child hook, and is rejected in a child/unknown task. Parent `create`,
+    `pause`, `resume` or `close` remains computer-only; shell chaining or
+    undocumented flags are rejected.
 
 ## 12. Open decisions (defaults)
 
