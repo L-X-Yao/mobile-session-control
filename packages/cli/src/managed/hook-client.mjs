@@ -115,7 +115,7 @@ export async function runHook({
     stdinText,
     fetchImpl = globalThis.fetch,
     sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
-    timeoutMs = DEFAULT_TIMEOUT_MS,
+    timeoutMs = null,
     pollMs = POLL_MS,
     now = () => Date.now(),
     randomBytes = crypto.randomBytes,
@@ -124,6 +124,10 @@ export async function runHook({
         fail('MSC_HOOK_TASK_ROOT_INVALID');
     }
     const { task, hookToken } = readTask(taskRoot);
+    const effectiveTimeout = Number.isSafeInteger(timeoutMs) && timeoutMs > 0
+        ? timeoutMs
+        : (Number.isSafeInteger(task.hookTimeoutMs) && task.hookTimeoutMs > 0
+            ? task.hookTimeoutMs : DEFAULT_TIMEOUT_MS);
     const input = parseInput(stdinText);
     const nonce = randomBytes(16).toString('hex');
     const fingerprint = expectedFingerprint({
@@ -157,7 +161,7 @@ export async function runHook({
         fail('MSC_HOOK_FINGERPRINT_MISMATCH');
     }
     const requestId = created.body.requestId;
-    const deadline = now() + timeoutMs;
+    const deadline = now() + effectiveTimeout;
     while (now() < deadline) {
         const polled = await requestJson(
             fetchImpl,

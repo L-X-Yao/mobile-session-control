@@ -38,6 +38,7 @@ listener or a cloud dependency.
 | Asset | Location |
 |---|---|
 | Hook token | Task root `hook.token`, 0600; relay stores only its hash |
+| Group token | Parent task root `group.json`, 0600; relay stores only its hash |
 | Task root and settings | `$XDG_STATE_HOME/msc/tasks/<taskId>/`, 0700; hook snapshot included |
 | Managed client token | Minted per session, bound to the paired device and session TTL |
 | Presence heartbeat | Task root `presence.json`, refreshed by the local attach path |
@@ -55,6 +56,11 @@ listener or a cloud dependency.
 | Hook code changes under a running task | The hook client is snapshotted into the task root at creation |
 | Input drives the attach TUI | C0/C1/ESC controls are stripped from phone messages and answers |
 | Approval burst or prompt injection | 10 requests/10 min burst freeze to computer-only; control-plane references in child tools are trust-boundary; no timeout auto-allow |
+| Cross-group or non-child parent decision | Group-token auth; group/child binding; request must be child-originated and pending for the parent; own requests are P0 |
+| Forged parent decision | Child nonce and action fingerprint required; group revision; single-use transition; wrong binding changes nothing |
+| Delegation lowers risk | Parent may only allow/deny/answer medium and question requests; high/trust/ambiguous go to the phone or computer without a parent allow |
+| Group child escapes its root | Canonical realpath containment revalidated at registration and every child hook request; a change fails the hook closed |
+| Parent wake drives a decision | Wake carries only the request ID; the parent group inbox is authoritative and the relay revalidates every decision |
 
 ## Threats and controls
 
@@ -85,7 +91,18 @@ listener or a cloud dependency.
   the approval gate.
 - The Bash allow-list is conservative, not a proof: an allowlisted test command
   can still execute project code with side effects.
-- The P1 parent/child delegation channel is not implemented; no parent can
-  approve a child yet.
+- P1 parent/child delegation is implemented and tested offline with real
+  Claude Code background sessions and a fake provider. Real provider, real
+  phone and 24-hour behavior remain `NO_DATA`.
+- Group pause/resume/close/rotate are local file changes and reach the relay on
+  the next registry scan (2 seconds). The relay has no separate group-state
+  push path.
+- A managed child runs with the same OS UID and is not sandboxed from the task
+  tree. If it discovers `$XDG_STATE_HOME/msc`, it can read a parent group file
+  or a hook token; such tool input is classified trust-boundary and needs the
+  computer, but filesystem isolation is not provided.
+- The parent wake is a best-effort PTY write; a missed wake leaves the child
+  pending until the parent reads the group inbox or the 90-second window
+  escalates.
 - Real phone, real provider, public/Tailscale exposure and 24-hour reliability
   remain `NO_DATA` unless separately authorized and observed.

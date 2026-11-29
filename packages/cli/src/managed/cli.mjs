@@ -1,19 +1,26 @@
 #!/usr/bin/env node
 // Local msc CLI: start, list, stop and attach managed tasks. It does not call a
 // provider by itself; starting with a prompt delegates to Claude Code.
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { validateNativeProfiles, readProfileKey, profileProviderEnv } from '../native/profiles.mjs';
 import {
+    addGroupChild,
+    createGroup,
     createTaskRoot,
+    findGroup,
     isTrustedCwd,
+    listGroups,
     listTaskRoots,
     newTaskId,
     newTaskName,
     readTaskRoot,
     resolveStateHome,
+    rotateGroupToken,
+    setGroupState,
     trustCwd,
     writeTask,
 } from './task-root.mjs';
@@ -98,6 +105,7 @@ function managedEnv({ stateHome, profile, taskRoot }) {
         HOME: home,
         PATH: process.env.PATH || '/usr/local/bin:/usr/bin:/bin',
         TMPDIR: taskRoot.tmpDir,
+        XDG_STATE_HOME: path.dirname(stateHome),
         CLAUDE_CONFIG_DIR: configDir,
         ...profileProviderEnv(profile, key),
         DISABLE_TELEMETRY: '1',
@@ -322,6 +330,191 @@ async function commandDecide(stateHome, positional) {
     fail('MSC_REQUEST_NOT_FOUND');
 }
 
+function commandCwd() {
+    try {
+        return fs.realpathSync(process.cwd());
+    } catch {
+        return path.resolve(process.cwd());
+    }
+}
+
+function groupForCommand(stateHome, options) {
+    if (typeof options.group === 'string') return findGroup(stateHome, options.group);
+    const cwd = commandCwd();
+    const matches = listGroups(stateHome).filter(({ item }) => {
+        try {
+            return fs.realpathSync(item.task.cwd) === cwd;
+        } catch {
+            return false;
+        }
+    });
+    if (matches.length === 0) fail('MSC_GROUP_NOT_FOUND');
+    if (matches.length > 1) fail('MSC_GROUP_AMBIGUOUS');
+    return matches[0];
+}
+
+async function groupRequest(item, group, suffix, options = {}) {
+    const relay = item.task.relay;
+    if (!relay || typeof relay.url !== 'string') fail('MSC_GROUP_RELAY_UNBOUND');
+    const response = await fetch(
+        `${relay.url}/v1/groups/${group.groupId}${suffix}`,
+        {
+            ...options,
+            headers: {
+                authorization: `Bearer ${group.groupToken}`,
+                ...(options.body ? { 'content-type': 'application/json' } : {}),
+            },
+        },
+    );
+    let body = null;
+    try { body = await response.json(); } catch { body = null; }
+    if (!response.ok) {
+        const code = body?.error || `HTTP_${response.status}`;
+        fail(`MSC_${String(code).toUpperCase()}`);
+    }
+    return { status: response.status, body };
+}
+
+function printGroup(group) {
+    process.stdout.write(`${JSON.stringify({
+        groupId: group.groupId,
+        parentTaskId: group.parentTaskId,
+        projectRoot: group.projectRoot,
+        state: group.state,
+        revision: group.revision,
+        children: group.children,
+        timing: group.timing,
+    })}\n`);
+}
+
+function commandGroupCreate(stateHome, options) {
+    if (typeof options.parent !== 'string') fail('MSC_GROUP_PARENT_REQUIRED');
+    const created = createGroup(stateHome, { parent: options.parent });
+    printGroup(created.group);
+}
+
+function commandGroupAddChild(stateHome, positional) {
+    const [parent, child] = positional;
+    if (!parent || !child) fail('MSC_GROUP_USAGE');
+    const added = addGroupChild(stateHome, { parent, child });
+    printGroup(added.group);
+}
+
+function commandGroupControl(stateHome, sub, positional) {
+    const groupId = positional[0];
+    if (!groupId) fail('MSC_GROUP_USAGE');
+    if (sub === 'rotate') {
+        const group = rotateGroupToken(stateHome, groupId);
+        process.stdout.write(`${JSON.stringify({
+            groupId: group.groupId,
+            rotated: true,
+            revision: group.revision,
+        })}\n`);
+        return;
+    }
+    const state = sub === 'pause' ? 'paused' : (sub === 'resume' ? 'active' : 'closed');
+    const group = setGroupState(stateHome, groupId, state);
+    printGroup(group);
+}
+
+async function commandGroupInbox(stateHome, options) {
+    const { group, item } = groupForCommand(stateHome, options);
+    const result = await groupRequest(item, group, '/inbox');
+    if (options.json) {
+        process.stdout.write(`${JSON.stringify(result.body)}\n`);
+        return;
+    }
+    for (const request of result.body.requests || []) {
+        process.stdout.write(
+            `${request.requestId} ${request.risk} ${request.tool} ${request.childName} `
+            + `${request.deadline} ${(request.allowedActions || []).join(',')}\n`,
+        );
+    }
+}
+
+async function commandGroupShow(stateHome, options, positional) {
+    const requestId = positional[0];
+    if (!requestId) fail('MSC_GROUP_USAGE');
+    const { group, item } = groupForCommand(stateHome, options);
+    const result = await groupRequest(item, group, '/inbox');
+    const request = (result.body.requests || []).find(
+        (entry) => entry.requestId === requestId,
+    );
+    if (!request) fail('MSC_REQUEST_NOT_FOUND');
+    process.stdout.write(`${JSON.stringify(request)}\n`);
+}
+
+async function commandGroupDecide(stateHome, options, positional) {
+    const [requestId, decision] = positional;
+    if (!requestId || !['allow', 'deny', 'escalate', 'answer'].includes(decision)) {
+        fail('MSC_GROUP_USAGE');
+    }
+    const { group, item } = groupForCommand(stateHome, options);
+    const inbox = await groupRequest(item, group, '/inbox');
+    const request = (inbox.body.requests || []).find(
+        (entry) => entry.requestId === requestId,
+    );
+    if (!request) fail('MSC_REQUEST_NOT_FOUND');
+    const payload = {
+        commandId: `cmd_${crypto.randomUUID()}`,
+        decision,
+        nonce: request.nonce,
+        actionFingerprint: request.actionFingerprint,
+        expectedRevision: inbox.body.revision,
+    };
+    if (typeof options.reason === 'string') payload.reason = options.reason;
+    if (decision === 'answer') {
+        let answers;
+        try {
+            answers = JSON.parse(options.answers);
+        } catch {
+            fail('MSC_GROUP_ANSWERS_INVALID');
+        }
+        if (!answers || typeof answers !== 'object' || Array.isArray(answers)) {
+            fail('MSC_GROUP_ANSWERS_INVALID');
+        }
+        payload.answers = answers;
+    }
+    const result = await groupRequest(
+        item,
+        group,
+        `/requests/${encodeURIComponent(requestId)}/decision`,
+        { method: 'POST', body: JSON.stringify(payload) },
+    );
+    process.stdout.write(`${JSON.stringify(result.body)}\n`);
+}
+
+async function commandGroupStopChild(stateHome, options, positional) {
+    const taskId = positional[0];
+    if (!taskId) fail('MSC_GROUP_USAGE');
+    const { group, item } = groupForCommand(stateHome, options);
+    const result = await groupRequest(
+        item,
+        group,
+        `/children/${encodeURIComponent(taskId)}/stop`,
+        {
+            method: 'POST',
+            body: JSON.stringify({ commandId: `cmd_${crypto.randomUUID()}` }),
+        },
+    );
+    process.stdout.write(`${JSON.stringify(result.body)}\n`);
+}
+
+function commandGroup(stateHome, positional, options) {
+    const [sub, ...args] = positional;
+    if (!sub) fail('MSC_GROUP_USAGE');
+    if (sub === 'create') return commandGroupCreate(stateHome, options);
+    if (sub === 'add-child') return commandGroupAddChild(stateHome, args);
+    if (sub === 'pause' || sub === 'resume' || sub === 'close' || sub === 'rotate') {
+        return commandGroupControl(stateHome, sub, args);
+    }
+    if (sub === 'inbox') return commandGroupInbox(stateHome, options);
+    if (sub === 'show') return commandGroupShow(stateHome, options, args);
+    if (sub === 'decide') return commandGroupDecide(stateHome, options, args);
+    if (sub === 'stop-child') return commandGroupStopChild(stateHome, options, args);
+    fail('MSC_GROUP_USAGE');
+}
+
 function commandStop(stateHome, options, positional) {
     const { task, paths } = findTask(stateHome, positional[0]);
     const profiles = loadProfiles(task.profileConfigPath, process.env.HOME);
@@ -378,7 +571,7 @@ async function commandAttach(stateHome, positional) {
 }
 
 function usage() {
-    process.stdout.write(`msc <start|trust|list|inbox|decide|stop|attach> [options]
+    process.stdout.write(`msc <start|trust|list|inbox|decide|stop|attach|group> [options]
 
 start   --profiles <file> --profile <id> [--model <model>] [--name <name>]
         [--cwd <path>] [--resume <sessionId>] [--prompt <text>]
@@ -388,9 +581,18 @@ inbox   [--json]
 decide  <requestId> <allow|deny>
 stop    <taskId|name>
 attach  <taskId|name>
+group create --parent <taskId>
+group add-child <parentId> <childId>
+group inbox [--json] [--group <groupId>]
+group show <requestId> [--group <groupId>]
+group decide <requestId> allow|deny|escalate|answer [--reason <text>]
+             [--answers <json>] [--group <groupId>]
+group stop-child <taskId> [--group <groupId>]
+group pause|resume|close|rotate <groupId>
 
 Managed tasks keep running when the terminal closes. Starting with a prompt
 sends a model request; use a fake provider unless a real run was approved.
+Group create/add/pause/resume/close/rotate are local computer actions.
 `);
 }
 
@@ -409,6 +611,7 @@ async function main() {
     if (command === 'decide') return commandDecide(stateHome, positional);
     if (command === 'stop') return commandStop(stateHome, options, positional);
     if (command === 'attach') return commandAttach(stateHome, positional);
+    if (command === 'group') return commandGroup(stateHome, positional, options);
     fail('MSC_COMMAND_INVALID');
 }
 

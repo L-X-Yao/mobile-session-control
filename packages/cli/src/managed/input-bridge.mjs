@@ -63,6 +63,18 @@ export class ManagedInputBridge {
         return entry;
     }
 
+    async notify(task, env, text) {
+        if (!task?.native?.shortId) return false;
+        const pty = this.ensure(task, env);
+        if (!pty) return false;
+        const ready = await pty.ready;
+        if (!ready) return false;
+        const cleaned = ptyText(text);
+        if (!cleaned) return false;
+        pty.child.stdin.write(`${cleaned}\r`);
+        return true;
+    }
+
     async pump(task, env) {
         const sessionId = task.relay?.sessionId;
         if (!sessionId) return;

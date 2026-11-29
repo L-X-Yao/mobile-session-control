@@ -342,6 +342,15 @@ private fun ProviderPicker(state: UiState, model: MscViewModel) {
     }
 }
 
+private fun groupTriggerLabel(trigger: String?): String = when (trigger) {
+    "parent_timeout" -> "父会话超时"
+    "parent_unavailable" -> "父会话不可用"
+    "parent_escalated" -> "父会话转交"
+    "high_risk" -> "高风险"
+    "group_burst" -> "组请求过载"
+    else -> "组待决"
+}
+
 @Composable
 private fun InboxCard(item: InboxItem, onClick: () -> Unit) {
     Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.secondaryContainer)) {
@@ -355,6 +364,13 @@ private fun InboxCard(item: InboxItem, onClick: () -> Unit) {
                     item.risk?.let { "${item.kind} · $it" } ?: item.kind,
                     style = MaterialTheme.typography.bodySmall,
                 )
+                if (item.groupId != null) {
+                    Text(
+                        "组 · ${item.childName ?: item.taskName} · "
+                            + groupTriggerLabel(item.trigger),
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                }
             }
             Button(onClick = onClick) { Text("查看") }
         }
@@ -383,6 +399,7 @@ private fun SessionCard(session: SessionInfo, state: UiState, model: MscViewMode
                     (session.profile ?: session.providerId) +
                         (session.state?.let { " · $it" } ?: "") +
                         (session.controlOwner?.let { " · $it" } ?: "") +
+                        (session.groupRole?.let { " · 组:$it" } ?: "") +
                         " · ${session.eventCount} events" +
                         if (session.closed) " · 已关闭" else "",
                     color = MaterialTheme.colorScheme.onSurfaceVariant,

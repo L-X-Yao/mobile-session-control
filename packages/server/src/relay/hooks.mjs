@@ -42,7 +42,7 @@ export function actionFingerprint({ sessionId, toolUseId, tool, action, nonce })
     return `sha256:${crypto.createHash('sha256').update(material, 'utf8').digest('hex')}`;
 }
 
-function realPath(target) {
+export function realPath(target) {
     let current = target;
     const suffix = [];
     while (true) {
@@ -58,7 +58,7 @@ function realPath(target) {
     }
 }
 
-function pathInside(cwd, candidate) {
+export function pathInside(cwd, candidate) {
     if (typeof candidate !== 'string' || candidate.length === 0) return false;
     const root = realPath(path.resolve(cwd));
     const target = realPath(path.resolve(cwd, candidate));
@@ -188,11 +188,21 @@ function classifyBash(command, cwd) {
     return 'high';
 }
 
-export function classifyRisk({ tool, action, cwd }) {
+export function classifyRisk({ tool, action, cwd, role = null }) {
     if (typeof tool !== 'string' || tool.length === 0) return 'high';
+    if (referencesTrustMaterial(action)) return 'trust_boundary';
     if (tool === 'AskUserQuestion') return 'question';
     if (tool.startsWith('mcp__')) return 'trust_boundary';
-    if (tool === 'Bash') return classifyBash(action?.command, cwd);
+    if (tool === 'Bash') {
+        const command = action?.command;
+        if (typeof command === 'string' && /(^|\s)msc(?=\s|$)/.test(command)) {
+            // Only the parent model's exact control argv is machine-allowed.
+            // In a child or unknown task every msc command is trust-boundary.
+            return role === 'parent' && parentControlAllowed(command)
+                ? 'auto' : 'trust_boundary';
+        }
+        return classifyBash(command, cwd);
+    }
     if (READ_TOOLS.has(tool)) {
         const target = actionPath(action);
         if (target && cwd && pathInside(cwd, target)) return 'auto';
@@ -219,6 +229,99 @@ export function allowedActionsFor(risk, pinnedOwner) {
     return ['stop', 'handoff'];
 }
 
+// Group cards follow the P1 delegation matrix. The phone never gets
+// `allow_once` for high, trust-boundary or ambiguous actions, and a burst
+// freeze pins new cards to the computer without an allow action.
+export function groupUserAllowedActions(risk, owner) {
+    if (risk === 'question') return owner === 'phone' ? ['answer', 'instruct'] : [];
+    if (owner !== 'phone') return ['stop', 'handoff'];
+    if (risk === 'medium') {
+        return ['allow_once', 'deny', 'stop_child', 'instruct', 'handoff'];
+    }
+    return ['deny', 'stop_child', 'instruct', 'handoff'];
+}
+
+export function parentAllowedActionsFor(risk) {
+    if (risk === 'question') return ['answer', 'escalate'];
+    if (risk === 'medium') return ['allow_once', 'deny', 'escalate'];
+    return [];
+}
+
+const PARENT_CONTROL_ACTIONS = new Set(['inbox', 'show', 'decide', 'stop-child']);
+
+// Shell operators outside quotes. Quoted JSON in `--answers` is still one
+// argv token, so it is allowed; chaining, substitution and globs are not.
+function shellOperatorsOutsideQuotes(command) {
+    let quote = null;
+    for (const ch of command) {
+        if (quote) {
+            if (ch === quote) quote = null;
+            continue;
+        }
+        if (ch === "'" || ch === '"') {
+            quote = ch;
+            continue;
+        }
+        if (/[|;&<>`$\\\n\r*?\[\]{}()!~]/.test(ch)) return true;
+    }
+    return quote !== null;
+}
+
+// Only the exact `msc group inbox|show|decide|stop-child` argv is allowed in
+// the parent control channel. Everything else, including create/add/pause/
+// resume/close and any shell chaining, stays trust-boundary.
+export function parentControlAllowed(command) {
+    if (typeof command !== 'string' || command.length === 0 || command.length > 2000) {
+        return false;
+    }
+    if (shellOperatorsOutsideQuotes(command)) return false;
+    const tokens = tokenizeBash(command.trim());
+    if (!tokens || tokens.length < 3) return false;
+    if (tokens[0] !== 'msc' || tokens[1] !== 'group') return false;
+    const action = tokens[2];
+    if (!PARENT_CONTROL_ACTIONS.has(action)) return false;
+    const rest = tokens.slice(3);
+    const positional = [];
+    for (let index = 0; index < rest.length; index += 1) {
+        const token = rest[index];
+        if (!token.startsWith('--')) {
+            positional.push(token);
+            continue;
+        }
+        if (token === '--json') continue;
+        if (token === '--group') {
+            const value = rest[index + 1];
+            if (!/^grp_[a-f0-9]{16,64}$/.test(value || '')) return false;
+            index += 1;
+            continue;
+        }
+        if (action === 'decide' && (token === '--reason' || token === '--answers')) {
+            const value = rest[index + 1];
+            if (value === undefined || value.startsWith('--')) return false;
+            index += 1;
+            continue;
+        }
+        return false;
+    }
+    if (action === 'inbox') return positional.length === 0;
+    if (action === 'show') return positional.length === 1;
+    if (action === 'stop-child') return positional.length === 1;
+    // decide <requestId> <allow|deny|escalate|answer>
+    return positional.length === 2
+        && ['allow', 'deny', 'escalate', 'answer'].includes(positional[1]);
+}
+
+function referencesTrustMaterial(action) {
+    let serialized;
+    try {
+        serialized = JSON.stringify(action ?? {});
+    } catch {
+        return true;
+    }
+    return /hook\.token|\/v1\/hooks|groupToken|relaySessionId|\/tasks\/tsk_[a-f0-9]/i
+        .test(serialized);
+}
+
 export class HookStore {
     constructor({
         now = Date.now,
@@ -238,6 +341,38 @@ export class HookStore {
         this.requests = new Map();
         this.events = [];
         this.bursts = new Map();
+        this.groupForSession = null;
+        this.noteGroupRequest = null;
+        this.clearGroupBurst = null;
+        this.groupTransition = null;
+    }
+
+    setGroupHooks({
+        groupForSession = null,
+        noteGroupRequest = null,
+        clearGroupBurst = null,
+        onTransition = null,
+    } = {}) {
+        this.groupForSession = typeof groupForSession === 'function' ? groupForSession : null;
+        this.noteGroupRequest = typeof noteGroupRequest === 'function' ? noteGroupRequest : null;
+        this.clearGroupBurst = typeof clearGroupBurst === 'function' ? clearGroupBurst : null;
+        this.groupTransition = typeof onTransition === 'function' ? onTransition : null;
+    }
+
+    setGroupBinding(sessionId, binding) {
+        const task = this.tasksBySession.get(sessionId);
+        if (!task) fail('TASK_NOT_REGISTERED', 404);
+        if (binding === null) {
+            task.group = null;
+            return this.publicTask(task);
+        }
+        if (!binding || typeof binding.groupId !== 'string'
+            || !/^grp_[a-f0-9]{16,64}$/.test(binding.groupId)
+            || (binding.role !== 'parent' && binding.role !== 'child')) {
+            fail('GROUP_BINDING_INVALID');
+        }
+        task.group = { groupId: binding.groupId, role: binding.role };
+        return this.publicTask(task);
     }
 
     registerTask({ sessionId, taskId, hookToken, cwd, owner = 'phone' }) {
@@ -257,6 +392,7 @@ export class HookStore {
             owner,
             revision: 1,
             revoked: false,
+            group: null,
         };
         this.tasksByToken.set(tokenHash, task);
         this.tasksBySession.set(sessionId, task);
@@ -299,6 +435,10 @@ export class HookStore {
         };
     }
 
+    taskGroup(task) {
+        return task.group ? { ...task.group } : null;
+    }
+
     record(request, status, actor = 'system') {
         const event = {
             requestId: request.requestId,
@@ -313,13 +453,76 @@ export class HookStore {
         return event;
     }
 
+    emitTransition(event) {
+        if (typeof this.groupTransition === 'function') this.groupTransition(event);
+    }
+
     expire() {
+        this.sweep();
+    }
+
+    expireRequest(request, reason) {
+        if (request.status !== 'pending' && request.status !== 'user_pending') return;
+        const wasUser = request.status === 'user_pending';
+        request.status = 'expired';
+        request.reason = reason || 'timeout';
+        this.record(request, 'expired');
+        if (request.groupId) {
+            this.emitTransition({
+                type: wasUser ? 'user-timeout' : 'group-expired',
+                request: this.publicRequest(request),
+            });
+        }
+    }
+
+    escalate(request, trigger) {
+        if (request.status !== 'pending_parent') return null;
+        const task = this.tasksBySession.get(request.sessionId);
+        const owner = trigger === 'parent_unavailable' && task?.owner === 'computer'
+            ? 'computer' : (task?.owner === 'computer' ? 'computer' : 'phone');
+        request.status = 'user_pending';
+        request.trigger = trigger;
+        request.parentDecision = 'none';
+        request.pinnedOwner = request.risk === 'question' ? owner : owner;
+        request.allowedActions = groupUserAllowedActions(request.risk, request.pinnedOwner);
+        request.escalatedAt = new Date(this.now()).toISOString();
+        const actor = trigger === 'parent_escalated' ? 'parent' : 'system';
+        this.record(request, 'escalated', actor);
+        this.emitTransition({
+            type: 'escalated',
+            trigger,
+            request: this.publicRequest(request),
+        });
+        return request;
+    }
+
+    sweep() {
         const at = this.now();
         for (const request of this.requests.values()) {
-            if (request.status !== 'pending') continue;
-            if (Date.parse(request.expiresAt) <= at) {
-                request.status = 'expired';
-                this.record(request, 'expired');
+            if (request.status === 'pending_parent') {
+                const group = this.groupForSession?.(request.sessionId) || null;
+                if (!group || group.parentAvailable === false) {
+                    this.escalate(request, 'parent_unavailable');
+                } else {
+                    const deadline = Date.parse(request.parentDeadline);
+                    if (!Number.isFinite(deadline) || at >= deadline) {
+                        this.escalate(request, 'parent_timeout');
+                    }
+                }
+                if (request.status === 'user_pending'
+                    && Date.parse(request.expiresAt) <= at) {
+                    this.expireRequest(request, 'user_timeout');
+                }
+                continue;
+            }
+            if (request.status === 'user_pending') {
+                if (Date.parse(request.expiresAt) <= at) {
+                    this.expireRequest(request, 'user_timeout');
+                }
+                continue;
+            }
+            if (request.status === 'pending' && Date.parse(request.expiresAt) <= at) {
+                this.expireRequest(request, 'timeout');
             }
         }
     }
@@ -343,11 +546,19 @@ export class HookStore {
         if (!action || typeof action !== 'object' || Array.isArray(action)) fail('ACTION_INVALID');
         if (Buffer.byteLength(JSON.stringify(action)) > MAX_ACTION_BYTES) fail('ACTION_TOO_LARGE');
         if (typeof nonce !== 'string' || nonce.length < 16 || nonce.length > 128) fail('NONCE_INVALID');
-        this.expire();
+        this.sweep();
+
+        const group = this.groupForSession?.(task.sessionId) || null;
+        if (group?.invalid) fail('group_child_mismatch', 409);
+        if (group && group.state === 'paused') fail('group_paused', 409);
+        const effectiveGroup = group && group.state === 'active' ? group : null;
 
         const requestId = `dec_${crypto.randomBytes(16).toString('hex')}`;
-        const risk = classifyRisk({ tool, action, cwd: task.cwd });
+        const risk = classifyRisk({
+            tool, action, cwd: task.cwd, role: task.group?.role || null,
+        });
         const kind = risk === 'question' ? 'question' : 'permission';
+        const timing = effectiveGroup?.timing || null;
         const request = {
             requestId,
             sessionId: task.sessionId,
@@ -366,11 +577,22 @@ export class HookStore {
             reason: null,
             actionFingerprint: actionFingerprint({ sessionId: task.sessionId, toolUseId, tool, action, nonce }),
             createdAt: new Date(this.now()).toISOString(),
-            expiresAt: new Date(this.now() + this.ttlMs).toISOString(),
+            expiresAt: new Date(this.now() + (timing?.totalTtlMs ?? this.ttlMs)).toISOString(),
             consumedAt: null,
             pinnedOwner: task.owner,
             allowedActions: allowedActionsFor(risk, task.owner),
             frozen: false,
+            groupId: null,
+            parentTaskId: effectiveGroup?.parentTaskId || null,
+            parentSessionId: effectiveGroup?.parentSessionId || null,
+            parentDeadline: null,
+            parentDecision: 'none',
+            parentReason: null,
+            parentAllowedActions: [],
+            parentDecidedAt: null,
+            decidedCommandId: null,
+            trigger: null,
+            escalatedAt: null,
             lifecycle: [],
         };
 
@@ -389,6 +611,36 @@ export class HookStore {
             }
         }
 
+        if (effectiveGroup && risk !== 'auto') {
+            request.groupId = effectiveGroup.groupId;
+            request.parentTaskId = effectiveGroup.parentTaskId;
+            request.parentSessionId = effectiveGroup.parentSessionId;
+            const note = this.noteGroupRequest?.(effectiveGroup.groupId)
+                || { frozen: false };
+            const frozen = Boolean(note.frozen || request.frozen);
+            const parentAvailable = effectiveGroup.parentAvailable !== false;
+            const delegable = risk === 'medium' || risk === 'question';
+            if (delegable && parentAvailable && !frozen) {
+                request.status = 'pending_parent';
+                request.pinnedOwner = 'parent';
+                request.allowedActions = [];
+                request.parentAllowedActions = parentAllowedActionsFor(risk);
+                request.parentDeadline = new Date(
+                    this.now() + effectiveGroup.timing.parentWindowMs,
+                ).toISOString();
+            } else {
+                request.status = 'user_pending';
+                request.trigger = frozen ? 'group_burst'
+                    : (delegable ? 'parent_unavailable' : 'high_risk');
+                request.pinnedOwner = frozen ? 'computer'
+                    : (risk === 'question' ? 'phone' : task.owner);
+                request.allowedActions = groupUserAllowedActions(
+                    risk, request.pinnedOwner,
+                );
+                request.frozen = frozen;
+            }
+        }
+
         if (risk === 'auto') {
             request.status = 'decided';
             request.decision = 'allow_once';
@@ -398,6 +650,12 @@ export class HookStore {
             this.record(request, 'issued');
         }
         this.requests.set(requestId, request);
+        if (request.groupId && request.status !== 'decided') {
+            this.emitTransition({
+                type: 'group-issued',
+                request: this.publicRequest(request),
+            });
+        }
         return this.publicRequest(request);
     }
 
@@ -446,25 +704,53 @@ export class HookStore {
         return { status: 'pending', requestId: request.requestId };
     }
 
-    decideLocal({ token, requestId, nonce, actionFingerprint: fingerprint, decision, reason = null }) {
+    decideLocal({
+        token, requestId, nonce, actionFingerprint: fingerprint,
+        decision, answers = null, reason = null,
+    }) {
         const task = this.authenticate(token);
         const request = this.getRequest(requestId);
         if (request.sessionId !== task.sessionId) fail('hook_session_mismatch', 403);
         if (request.nonce !== nonce) fail('decision_nonce_invalid', 409);
         if (request.actionFingerprint !== fingerprint) fail('action_fingerprint_mismatch', 409);
-        if (request.status !== 'pending') fail('decision_not_pending', 409);
-        if (decision !== 'allow_once' && decision !== 'deny') fail('DECISION_INVALID');
+        if (!['pending', 'pending_parent', 'user_pending'].includes(request.status)) {
+            fail('decision_not_pending', 409);
+        }
+        if (request.status === 'user_pending' && Date.parse(request.expiresAt) <= this.now()) {
+            this.expireRequest(request, 'user_timeout');
+            fail('user_timeout', 409);
+        }
+        if (request.kind === 'question') {
+            if (decision !== 'answer') fail('DECISION_INVALID');
+            if (!answers || typeof answers !== 'object' || Array.isArray(answers)
+                || Object.keys(answers).length === 0) {
+                fail('invalid_answers');
+            }
+            request.answers = answers;
+        } else if (decision !== 'allow_once' && decision !== 'deny') {
+            fail('DECISION_INVALID');
+        }
         request.status = 'decided';
         request.decision = decision;
         request.actor = 'computer';
+        request.decidedBy = 'computer';
         request.reason = reason;
+        if (request.groupId) this.clearGroupBurst?.(request.groupId);
         this.record(request, 'decided', 'computer');
+        if (request.groupId) {
+            this.emitTransition({
+                type: 'computer-decided',
+                request: this.publicRequest(request),
+            });
+        }
         return this.publicRequest(request);
     }
 
     handoff({ requestId }) {
         const request = this.getRequest(requestId);
-        if (request.status !== 'pending') fail('decision_not_pending', 409);
+        if (!['pending', 'pending_parent', 'user_pending'].includes(request.status)) {
+            fail('decision_not_pending', 409);
+        }
         if (request.kind !== 'permission') fail('question_not_pending', 409);
         request.pinnedOwner = 'computer';
         request.allowedActions = ['stop', 'handoff'];
@@ -475,8 +761,14 @@ export class HookStore {
     answerQuestion({ requestId, answers }) {
         const request = this.getRequest(requestId);
         if (request.kind !== 'question') fail('question_not_pending', 409);
-        if (request.status !== 'pending') fail('decision_not_pending', 409);
+        if (!['pending', 'user_pending'].includes(request.status)) {
+            fail('decision_not_pending', 409);
+        }
         if (request.pinnedOwner !== 'phone') fail('decision_owner_mismatch', 403);
+        if (request.status === 'user_pending' && Date.parse(request.expiresAt) <= this.now()) {
+            this.expireRequest(request, 'user_timeout');
+            fail('user_timeout', 409);
+        }
         if (!answers || typeof answers !== 'object' || Array.isArray(answers)
             || Object.keys(answers).length === 0) {
             fail('invalid_answers');
@@ -485,7 +777,14 @@ export class HookStore {
         request.decision = 'answer';
         request.answers = answers;
         request.actor = 'user';
+        request.decidedBy = 'user';
         this.record(request, 'decided', 'user');
+        if (request.groupId) {
+            this.emitTransition({
+                type: 'user-decided',
+                request: this.publicRequest(request),
+            });
+        }
         return this.publicRequest(request);
     }
 
@@ -493,20 +792,109 @@ export class HookStore {
         const request = this.getRequest(requestId);
         if (request.nonce !== nonce) fail('decision_nonce_invalid', 409);
         if (request.actionFingerprint !== fingerprint) fail('action_fingerprint_mismatch', 409);
-        if (request.status !== 'pending') fail('decision_not_pending', 409);
+        if (!['pending', 'user_pending'].includes(request.status)) {
+            fail('decision_not_pending', 409);
+        }
         if (request.pinnedOwner !== 'phone') fail('decision_owner_mismatch', 403);
+        if (request.status === 'user_pending' && Date.parse(request.expiresAt) <= this.now()) {
+            this.expireRequest(request, 'user_timeout');
+            fail('user_timeout', 409);
+        }
         if (!request.allowedActions.includes(decision)) fail('decision_forbidden', 403);
         request.status = 'decided';
         request.decision = decision;
         request.actor = 'user';
+        request.decidedBy = 'user';
         request.reason = reason;
         this.record(request, 'decided', 'user');
+        if (request.groupId) {
+            this.emitTransition({
+                type: 'user-decided',
+                request: this.publicRequest(request),
+            });
+        }
         return this.publicRequest(request);
+    }
+
+    decideParent({
+        requestId, groupId, parentSessionId, nonce, actionFingerprint: fingerprint,
+        decision, answers = null, reason = null, commandId = null,
+    }) {
+        const request = this.getRequest(requestId);
+        if (!request.groupId || request.groupId !== groupId) fail('request_not_child', 404);
+        if (request.parentSessionId !== parentSessionId) fail('request_not_child', 404);
+        if (request.status !== 'pending_parent') fail('decision_not_pending', 409);
+        if (request.nonce !== nonce) fail('decision_nonce_invalid', 409);
+        if (request.actionFingerprint !== fingerprint) fail('action_fingerprint_mismatch', 409);
+        if (Date.parse(request.parentDeadline) <= this.now()) {
+            this.escalate(request, 'parent_timeout');
+            fail('parent_timeout', 409);
+        }
+        if (decision === 'escalate') {
+            this.escalate(request, 'parent_escalated');
+            if (reason) request.parentReason = reason;
+            return this.publicRequest(request);
+        }
+        if (request.kind === 'question') {
+            if (decision !== 'answer') fail('delegation_forbidden', 403);
+            if (!answers || typeof answers !== 'object' || Array.isArray(answers)
+                || Object.keys(answers).length === 0) {
+                fail('invalid_answers');
+            }
+            request.answers = answers;
+        } else if (decision !== 'allow_once' && decision !== 'deny') {
+            fail('delegation_forbidden', 403);
+        }
+        if (request.risk !== 'medium' && request.risk !== 'question') {
+            fail('delegation_forbidden', 403);
+        }
+        request.status = 'decided';
+        request.decision = decision;
+        request.actor = 'parent';
+        request.decidedBy = 'parent';
+        request.reason = reason;
+        request.parentDecision = decision;
+        request.parentReason = reason;
+        request.parentDecidedAt = new Date(this.now()).toISOString();
+        request.decidedCommandId = commandId;
+        this.record(request, 'decided', 'parent');
+        this.emitTransition({
+            type: 'parent-decided',
+            request: this.publicRequest(request),
+        });
+        return this.publicRequest(request);
+    }
+
+    listGroupRequests(groupId, statuses = null) {
+        this.expire();
+        return [...this.requests.values()]
+            .filter((request) => request.groupId === groupId
+                && (statuses === null || statuses.includes(request.status)))
+            .map((request) => this.publicRequest(request));
+    }
+
+    revokeGroup(groupId) {
+        const revoked = [];
+        for (const request of this.requests.values()) {
+            if (request.groupId !== groupId
+                || (request.status !== 'pending_parent' && request.status !== 'user_pending')) {
+                continue;
+            }
+            request.status = 'revoked';
+            request.decision = 'deny';
+            request.reason = 'revoked';
+            this.record(request, 'revoked', 'system');
+            revoked.push(this.publicRequest(request));
+        }
+        return revoked;
     }
 
     revokePending(sessionId) {
         for (const request of this.requests.values()) {
-            if (request.sessionId !== sessionId || request.status !== 'pending') continue;
+            if (request.sessionId !== sessionId
+                || !['pending', 'pending_parent', 'user_pending'].includes(request.status)) {
+                continue;
+            }
             request.status = 'revoked';
             request.decision = 'deny';
             request.reason = 'revoked';
@@ -573,6 +961,16 @@ export class HookStore {
                 || typeof raw.revoked !== 'boolean') {
                 fail('HOOK_STATE_INVALID');
             }
+            let group = null;
+            if (raw.group !== undefined && raw.group !== null) {
+                if (!raw.group || typeof raw.group !== 'object'
+                    || typeof raw.group.groupId !== 'string'
+                    || !/^grp_[a-f0-9]{16,64}$/.test(raw.group.groupId)
+                    || (raw.group.role !== 'parent' && raw.group.role !== 'child')) {
+                    fail('HOOK_STATE_INVALID');
+                }
+                group = { groupId: raw.group.groupId, role: raw.group.role };
+            }
             const task = {
                 sessionId: raw.sessionId,
                 taskId: raw.taskId,
@@ -581,6 +979,7 @@ export class HookStore {
                 owner: raw.owner,
                 revision: raw.revision,
                 revoked: raw.revoked,
+                group,
             };
             tasksByToken.set(task.tokenHash, task);
             tasksBySession.set(task.sessionId, task);
@@ -590,7 +989,8 @@ export class HookStore {
             if (!raw || typeof raw !== 'object'
                 || typeof raw.requestId !== 'string' || typeof raw.sessionId !== 'string'
                 || !raw.sessionId || !raw.requestId
-                || !['pending', 'decided', 'consumed', 'expired', 'revoked'].includes(raw.status)
+                || !['pending', 'pending_parent', 'user_pending', 'decided',
+                    'consumed', 'expired', 'revoked'].includes(raw.status)
                 || !Array.isArray(raw.allowedActions) || !Array.isArray(raw.lifecycle)) {
                 fail('HOOK_STATE_INVALID');
             }
