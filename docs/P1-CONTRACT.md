@@ -83,6 +83,7 @@ msc group inbox [--json]
 msc group show <requestId> [--json]
 msc group decide <requestId> allow|deny|escalate|answer --reason <text>
 msc group stop-child <taskId>
+msc group pause|resume|close <groupId>
 ```
 
 Relay endpoints:
@@ -159,35 +160,52 @@ The exception card extends P0 `InboxItem` with:
   phone `allow_once`.
 - The group token never goes to the phone. The phone reads the card through the
   P0 managed inbox and acts through the child session's P0 client token.
-- `instruct` sends a short instruction message to the child input; it is not a
-  decision. `stop_child` uses the P0 stop command. `handoff` uses the P0
-  handoff command and leaves the card pending for the computer.
-- All three carry `commandId`, child session ID and `expectedRevision`; no fake
-  button is accepted.
+- `instruct` sends a bounded instruction (maximum 2000 characters, control
+  characters stripped) to the child through the P0 managed message envelope.
+  It is not a decision and not a free-input path; the P0 owner, local-presence
+  and `expectedRevision` checks apply, and a rejected instruction is visible to
+  the phone.
+- `stop_child` uses the P0 stop command. P0 stops always remain available and
+  omit `expectedRevision`; a stale revision must never disable Stop.
+- `handoff` uses the P0 handoff command, carries `commandId`/child session
+  ID/`expectedRevision`, and leaves the card pending for the computer.
+- No fake button is accepted: each phone action is a P0 envelope command with
+  its own `commandId`; duplicates resolve to the original result.
 
 ## 6. Deadlines and lifecycle
 
 - Child request total TTL: 990 seconds.
 - Parent window: 90 seconds from request creation.
 - User window: 900 seconds from escalation.
-- Group child hook timeout: 1200 seconds, longer than the 990-second decision
-  TTL plus consumption margin. If the installed Claude rejects 1200 seconds,
-  the user window is shortened to 810 seconds so total TTL stays 900 seconds;
-  this is recorded as a capability condition.
+- Group child hook timeout and hook-client poll timeout: 1200 seconds, longer
+  than the 990-second decision TTL plus a 210-second consumption margin.
+- Fallback when the installed Claude rejects 1200 seconds: use a 960-second
+  hook timeout and hook-client poll timeout, shorten total TTL to 900 seconds
+  (90-second parent + 810-second user) and keep a 60-second margin. If the
+  installed Claude cannot support 960 seconds, start fails with
+  `unsupported_claude_version`; it must not silently use a shorter window.
+  The chosen capability condition is recorded in the group task file.
 - A decision is single-use. Parent and timeout race: the first accepted
   transition wins; a later timeout or decision cannot overwrite it.
 - Parent allow/deny/answer records `decided`; the hook consumes it once.
 - Parent escalate or 90-second timeout creates one user card; parent
   unavailable/stopped escalates immediately.
-- User allow/deny records `decided`; user 15-minute timeout records `expired`
-  and the hook exits non-zero. No timeout auto-allows.
-- Group close/pause:
-  - `paused` blocks new child approvals and parent decisions; existing cards
-    remain pending until expiry.
+- User allow/deny records `decided`.
+- User 15-minute timeout records `expired`; the hook exits non-zero and the
+  registry stops the child's current native turn with `reasonCode=user_timeout`,
+  state `stopped`. The same native session/conversation is kept; there is no
+  automatic resume. An explicit `msc` resume is a new action.
+- Group pause/resume/close are computer-only local commands:
+  `msc group pause|resume|close <groupId>`; the registry updates the relay.
+  - `paused` blocks new child approvals and parent decisions
+    (`group_paused`); existing pending cards remain pending and can expire.
+  - `resume` returns the group to `active`; no pending card is re-issued.
   - `closed` revokes pending group cards (`revoked`, not `expired`); child
     tasks continue and their new approvals revert to the P0 phone/computer
     path. `group_closed` is returned for group-scoped APIs.
 - A group burst freezes new requests to computer-only; it never bulk-allows.
+  The freeze clears only after 10 quiet minutes or a local computer decision;
+  a phone decision on an existing card never clears it.
 
 ## 7. Audit
 
@@ -204,7 +222,8 @@ The exception card extends P0 `InboxItem` with:
 
 - Group burst: 20 requests/10 minutes across children freezes the group; one
   user notification; existing pending cards keep their authority; new requests
-  are computer-only until 10 quiet minutes or a user decision.
+  are computer-only until 10 quiet minutes or a local computer decision. A
+  phone decision on an existing card does not clear the freeze.
 - A child tool input that references `msc`, a task root, hook token, relay URL
   or policy override is `trust_boundary` and never parent-decidable.
 - Wake messages carry only request IDs and child name.
@@ -263,10 +282,13 @@ user_pending
   -> user_decided         (allow/deny; hook consumes once)
   -> expired              (900-second user timeout; no execution)
   -> revoked              (group close/device revocation)
-
-pending_parent | user_pending
-  -> paused               (group pause; existing card remains, no new approvals)
 ```
+
+Group state is separate: `active -> paused -> active` (resume) or
+`active/paused -> closed`. Pausing does not change request state; existing
+cards remain pending until expiry or close. User timeout additionally stops the
+child's current native turn (`stopped`, `reasonCode=user_timeout`) while keeping
+the same conversation for an explicit later resume.
 
 `decided` is not `executed`. The hook poll moves the request to `consumed`; a
 command-status `executed` is emitted only after the child acts. Timeout,
@@ -287,20 +309,28 @@ revocation and close are terminal and never become allow.
 7. Parent 90-second timeout creates one user card with the timeout trigger.
 8. Parent unavailable/stopped escalates immediately; busy waits up to 90
    seconds; a missed wake is recovered from the inbox.
-9. User 15-minute timeout denies, pauses the child, leaves an expired card and
-   never executes; a retry creates a new request.
-10. Boundary: parent allow at 89 seconds and user allow at 14m59s are
-    consumable; the next millisecond is terminal.
+9. User 15-minute timeout denies, stops the child's current native turn
+   (`stopped/user_timeout`), leaves an expired card, never executes and does
+   not auto-resume; a retry creates a new request and an explicit resume keeps
+   the same conversation.
+10. Boundary: parent allow at 89s, user allow at deadline−1ms, and the fallback
+    window at deadline−1ms are consumable; the exact deadline is terminal and
+    rejected. The fallback hook timeout is 960s with a 60s margin.
 11. Parent and timeout race: exactly one transition wins; no overwrite.
 12. Parent deny is audited and does not notify the user by default; three
     consecutive denies create one visibility-only summary card.
 13. Group burst freezes new requests to computer-only and never bulk-allows;
-    existing pending cards keep their authority.
+    existing pending cards keep their authority; phone decisions do not clear
+    the freeze; only 10 quiet minutes or a local computer decision do.
 14. A child tool referencing `msc`, a task root, hook token or relay URL is
     trust-boundary and not parent-decidable.
-15. Child stop from parent/user is audited; local task/hook cleanup is tested.
-16. Group close revokes pending cards; children continue under P0 routing.
-    Group pause blocks new approvals but preserves existing cards.
+15. Child stop from parent/user is audited; Stop succeeds without
+    `expectedRevision` even after a presence/revision change, and cleanup is
+    tested. `instruct` is accepted only through the P0 managed message envelope
+    with owner/presence/revision checks; rejection is visible.
+16. Group pause blocks new approvals but preserves existing cards; resume
+    returns to active without re-issuing them; close revokes pending cards and
+    children continue under P0 routing.
 17. Parent wake carries only IDs/name and is best-effort; inbox remains
     authoritative; `dec_` IDs are used consistently.
 18. Parent question answer and negative cases work; parent without `answers`
