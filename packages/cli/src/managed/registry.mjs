@@ -4,7 +4,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { listTaskRoots, setRelayBinding, writeTask } from './task-root.mjs';
-import { listBackgroundAgents, selectAgent } from './native-bg.mjs';
+import { listBackgroundAgents, selectAgent, stopManagedTask } from './native-bg.mjs';
 
 function fail(code) {
     const error = new Error(code);
@@ -26,6 +26,7 @@ export class ManagedRegistry {
         updateState = null,
         updatePresence = null,
         pumpInput = null,
+        isClosed = null,
         scanMs = 2000,
         staleStartMs = 30000,
         onLog = () => {},
@@ -53,6 +54,7 @@ export class ManagedRegistry {
         this.updateState = updateState;
         this.updatePresence = updatePresence;
         this.pumpInput = pumpInput;
+        this.isClosed = isClosed;
         this.transcripts = new Map();
         this.scanMs = scanMs;
         this.staleStartMs = staleStartMs;
@@ -248,6 +250,41 @@ export class ManagedRegistry {
                         relay = await this.ensureRelay(reconciled.task, reconciled);
                         reconciled.task.relay = relay;
                         this.onLog(`managed task ${reconciled.task.taskId} bound to ${relay.sessionId}`);
+                    }
+                    if (this.isClosed?.(relay.sessionId)) {
+                        if (reconciled.task.state !== 'stopped') {
+                            if (reconciled.task.native?.shortId) {
+                                try {
+                                    stopManagedTask({
+                                        claudePath: this.claudePath,
+                                        env: reconciled.env,
+                                        cwd: reconciled.task.cwd,
+                                        shortId: reconciled.task.native.shortId,
+                                    });
+                                } catch (error) {
+                                    this.onLog(`managed close stop failed: ${error.code || error.message}`);
+                                }
+                            }
+                            reconciled.task.state = 'stopped';
+                            reconciled.task.reasonCode = 'stopped_by_user';
+                            reconciled.task.reasonMessage = 'Closed from phone';
+                            writeTask(reconciled.paths.taskFile, reconciled.task, this.now());
+                            if (this.updateState) {
+                                this.updateState({
+                                    sessionId: relay.sessionId,
+                                    state: 'stopped',
+                                    reasonCode: reconciled.task.reasonCode,
+                                    reasonMessage: reconciled.task.reasonMessage,
+                                });
+                            }
+                        }
+                        results.push({
+                            task: reconciled.task,
+                            paths: reconciled.paths,
+                            relay,
+                            changed: true,
+                        });
+                        continue;
                     }
                     if (this.updateState && reconciled.task.relay?.sessionId) {
                         this.updateState({

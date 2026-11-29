@@ -31,6 +31,7 @@ data class SessionInfo(
     val profile: String? = null,
     val model: String? = null,
     val controlOwner: String? = null,
+    val controlRevision: Long = 1,
     val localPresent: Boolean = false,
     val updatedAt: String? = null,
 )
@@ -127,6 +128,7 @@ internal class MscClient : TokenRenewalClient {
                 profile = item.optString("profile").ifEmpty { null },
                 model = item.optString("model").ifEmpty { null },
                 controlOwner = item.optJSONObject("control")?.optString("owner")?.ifEmpty { null },
+                controlRevision = item.optJSONObject("control")?.optLong("revision", 1) ?: 1,
                 localPresent = item.optJSONObject("control")?.optBoolean("localPresent", false) ?: false,
                 updatedAt = item.optString("updatedAt").ifEmpty { null },
             )
@@ -228,13 +230,21 @@ internal class MscClient : TokenRenewalClient {
         }
     }
 
-    fun sendMessage(baseUrl: String, token: String, sessionId: String, content: String) {
+    fun sendMessage(
+        baseUrl: String,
+        token: String,
+        sessionId: String,
+        content: String,
+        expectedRevision: Long,
+    ) {
         request(
             baseUrl,
             "/v1/sessions/$sessionId/messages",
             token,
             "POST",
-            JSONObject().put("content", content),
+            JSONObject()
+                .put("content", content)
+                .put("expectedRevision", expectedRevision),
         )
     }
 

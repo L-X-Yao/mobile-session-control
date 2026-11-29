@@ -1287,6 +1287,12 @@ export async function createRelay({
                 sendJson(res, 403, { error: 'control_denied' });
                 return;
             }
+            if (session.kind === 'managed'
+                && (!Number.isSafeInteger(body.expectedRevision)
+                    || body.expectedRevision !== session.controlRevision)) {
+                sendJson(res, 409, { error: 'control_revision_stale' });
+                return;
+            }
             if (typeof body.content !== 'string' || body.content.length === 0
                 || body.content.length > 10000) {
                 sendJson(res, 400, { error: 'invalid_message_content' });
@@ -1687,6 +1693,10 @@ export async function createRelay({
         schedulePersist();
     }
 
+    function isSessionClosed(sessionId) {
+        return Boolean(sessions.get(sessionId)?.closedAt);
+    }
+
     function setLocalPresence(sessionId, localPresent) {
         const session = sessions.get(sessionId);
         if (!session || session.kind !== 'managed') return false;
@@ -1760,6 +1770,7 @@ export async function createRelay({
         readManagedInput,
         ackManagedInput,
         setLocalPresence,
+        isSessionClosed,
         stateFile,
         get pairingConsumed() { return pairingConsumed; },
         get persistError() { return lastPersistError; },

@@ -411,6 +411,7 @@ export async function runService(config) {
                 ),
                 appendEvent: (sessionId, event) => relay.appendManagedEvent(sessionId, event),
                 pumpInput: (task, env) => managedInput.pump(task, env),
+                isClosed: (sessionId) => relay.isSessionClosed(sessionId),
                 scanMs: 2000,
                 onLog: (message) => log(`managed: ${message}`),
             });

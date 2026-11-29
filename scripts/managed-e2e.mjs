@@ -200,7 +200,10 @@ async function main() {
                 authorization: `Bearer ${clientToken}`,
                 'content-type': 'application/json',
             },
-            body: JSON.stringify({ content: 'E2E-MSG' }),
+            body: JSON.stringify({
+                content: 'E2E-MSG',
+                expectedRevision: relay.sessions.get(sessionId).controlRevision,
+            }),
         });
         if (message.status !== 201) throw new Error(`message ${message.status}`);
         await waitFor('second turn end', async () => {

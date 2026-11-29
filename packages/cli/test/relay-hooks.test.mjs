@@ -411,7 +411,10 @@ test('local presence blocks phone input but keeps Stop available', async (t) => 
             authorization: `Bearer ${clientToken}`,
             'content-type': 'application/json',
         },
-        body: JSON.stringify({ content: 'after local exit' }),
+        body: JSON.stringify({
+            content: 'after local exit',
+            expectedRevision: relay.sessions.get(sessionId).controlRevision,
+        }),
     });
     assert.equal(sent.status, 201);
 });

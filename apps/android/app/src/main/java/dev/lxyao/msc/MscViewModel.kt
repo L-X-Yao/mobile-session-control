@@ -316,7 +316,7 @@ class MscViewModel(application: Application) : AndroidViewModel(application) {
             try {
                 val token = tokens(base).sessionToken(session.sessionId)
                     ?: throw IllegalStateException("token 失效，请重新配对")
-                client.sendMessage(base, token, session.sessionId, text)
+                client.sendMessage(base, token, session.sessionId, text, session.controlRevision)
             } catch (error: Exception) {
                 _state.update { it.copy(status = "发送失败：${error.message}") }
             }
