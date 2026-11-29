@@ -7,6 +7,7 @@ import java.io.InputStreamReader
 import java.net.HttpURLConnection
 import java.net.URL
 import java.nio.charset.StandardCharsets
+import java.util.UUID
 
 data class Provider(
     val id: String,
@@ -243,6 +244,7 @@ internal class MscClient : TokenRenewalClient {
             token,
             "POST",
             JSONObject()
+                .put("commandId", UUID.randomUUID().toString())
                 .put("content", content)
                 .put("expectedRevision", expectedRevision),
         )
@@ -258,6 +260,7 @@ internal class MscClient : TokenRenewalClient {
         actionFingerprint: String? = null,
     ) {
         val body = JSONObject()
+            .put("commandId", UUID.randomUUID().toString())
             .put("type", "permission-decision")
             .put("requestId", requestId)
             .put("decision", decision)
@@ -305,6 +308,7 @@ internal class MscClient : TokenRenewalClient {
             token,
             "POST",
             JSONObject()
+                .put("commandId", UUID.randomUUID().toString())
                 .put("type", "question-answer")
                 .put("requestId", requestId)
                 .put("answers", answers),
@@ -317,7 +321,9 @@ internal class MscClient : TokenRenewalClient {
             "/v1/sessions/$sessionId/commands",
             token,
             "POST",
-            JSONObject().put("type", "stop"),
+            JSONObject()
+                .put("commandId", UUID.randomUUID().toString())
+                .put("type", "stop"),
         )
     }
 

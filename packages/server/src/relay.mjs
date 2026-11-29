@@ -235,8 +235,27 @@ function validateCommand(body) {
         }
         return null;
     }
+    if (body.type === 'handoff') {
+        if (!isText(body.requestId, 128)) return 'invalid_command_request_id';
+        return null;
+    }
     if (body.type === 'stop') return null;
     return 'invalid_command_type';
+}
+
+function stableString(value) {
+    if (Array.isArray(value)) return `[${value.map(stableString).join(',')}]`;
+    if (value && typeof value === 'object') {
+        return `{${Object.keys(value).sort()
+            .map((key) => `${JSON.stringify(key)}:${stableString(value[key])}`).join(',')}}`;
+    }
+    return JSON.stringify(value);
+}
+
+function bodyHash(body) {
+    const copy = { ...body };
+    delete copy.commandId;
+    return crypto.createHash('sha256').update(stableString(copy), 'utf8').digest('hex');
 }
 
 function routeParts(pathname) {
@@ -942,8 +961,10 @@ export async function createRelay({
                 managedReasonMessage: null,
                 managedUpdatedAt: null,
                 messages: [],
+                messageIds: [],
                 events: [],
                 commands: [],
+                commandIds: [],
                 pendingPermission: null,
                 pendingKind: null,
                 seenPermissions: new Set(),
@@ -1192,6 +1213,23 @@ export async function createRelay({
                 sendJson(res, 403, { error: 'control_denied' });
                 return;
             }
+            let commandHash = null;
+            if (body.commandId !== undefined) {
+                if (!isText(body.commandId, 128)) {
+                    sendJson(res, 400, { error: 'invalid_command_id' });
+                    return;
+                }
+                commandHash = bodyHash(body);
+                const seen = session.commandIds.find((entry) => entry.id === body.commandId);
+                if (seen) {
+                    if (seen.hash === commandHash) {
+                        sendJson(res, 200, { seq: seen.seq, duplicate: true });
+                    } else {
+                        sendJson(res, 409, { error: 'command_id_conflict' });
+                    }
+                    return;
+                }
+            }
             const invalid = validateCommand(body);
             if (invalid) {
                 sendJson(res, 400, { error: invalid });
@@ -1221,6 +1259,21 @@ export async function createRelay({
                     || session.pendingKind !== 'permission')) {
                 sendJson(res, 409, { error: 'permission_not_pending' });
                 return;
+            }
+            if (body.type === 'handoff') {
+                if (session.kind !== 'managed') {
+                    sendJson(res, 409, { error: 'task_not_managed' });
+                    return;
+                }
+                try {
+                    hookStore.handoff({ requestId: body.requestId });
+                    session.controlOwner = 'computer';
+                    session.controlRevision += 1;
+                    appendControlEvent(session);
+                } catch (error) {
+                    sendHookFailure(res, error);
+                    return;
+                }
             }
             if (body.type === 'question-answer' && session.kind === 'managed') {
                 try {
@@ -1263,7 +1316,13 @@ export async function createRelay({
                 session.pendingPermission = null;
                 session.pendingKind = null;
             }
+            if (body.type === 'handoff') {
+                command.requestId = body.requestId;
+            }
             session.commands.push(command);
+            if (commandHash !== null) {
+                session.commandIds.push({ id: body.commandId, hash: commandHash, seq });
+            }
             persist();
             sendJson(res, 201, { seq });
             return;
@@ -1305,6 +1364,23 @@ export async function createRelay({
                 sendJson(res, 409, { error: 'control_revision_stale' });
                 return;
             }
+            let messageHash = null;
+            if (body.commandId !== undefined) {
+                if (!isText(body.commandId, 128)) {
+                    sendJson(res, 400, { error: 'invalid_command_id' });
+                    return;
+                }
+                messageHash = bodyHash(body);
+                const seen = session.messageIds.find((entry) => entry.id === body.commandId);
+                if (seen) {
+                    if (seen.hash === messageHash) {
+                        sendJson(res, 200, { seq: seen.seq, duplicate: true });
+                    } else {
+                        sendJson(res, 409, { error: 'command_id_conflict' });
+                    }
+                    return;
+                }
+            }
             if (typeof body.content !== 'string' || body.content.length === 0
                 || body.content.length > 10000) {
                 sendJson(res, 400, { error: 'invalid_message_content' });
@@ -1318,6 +1394,9 @@ export async function createRelay({
                 content: body.content,
                 at: new Date().toISOString(),
             });
+            if (messageHash !== null) {
+                session.messageIds.push({ id: body.commandId, hash: messageHash, seq });
+            }
             persist();
             sendJson(res, 201, { seq });
             return;

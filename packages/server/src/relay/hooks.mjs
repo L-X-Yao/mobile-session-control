@@ -343,6 +343,16 @@ export class HookStore {
         return this.publicRequest(request);
     }
 
+    handoff({ requestId }) {
+        const request = this.getRequest(requestId);
+        if (request.status !== 'pending') fail('decision_not_pending', 409);
+        if (request.kind !== 'permission') fail('question_not_pending', 409);
+        request.pinnedOwner = 'computer';
+        request.allowedActions = ['stop', 'handoff'];
+        this.record(request, 'handed_off', 'user');
+        return this.publicRequest(request);
+    }
+
     answerQuestion({ requestId, answers }) {
         const request = this.getRequest(requestId);
         if (request.kind !== 'question') fail('question_not_pending', 409);

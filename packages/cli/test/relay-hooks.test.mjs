@@ -158,6 +158,10 @@ test('managed AskUserQuestion is answered over the command stream', async (t) =>
     });
     assert.ok(events.body.events.some((event) => event.type === 'question-request'
         && event.requestId === created.body.requestId));
+    const detail = await json(`${relay.url}/v1/sessions/${sessionId}`, {
+        headers: { authorization: `Bearer ${clientToken}` },
+    });
+    assert.equal(detail.body.state, 'waiting_input');
 
     const answered = await json(`${relay.url}/v1/sessions/${sessionId}/commands`, {
         method: 'POST',
@@ -179,6 +183,92 @@ test('managed AskUserQuestion is answered over the command stream', async (t) =>
     assert.equal(consumed.status, 200);
     assert.equal(consumed.body.decision, 'answer');
     assert.deepEqual(consumed.body.answers, { 'Pick one': 'A' });
+});
+
+test('commands and messages deduplicate by commandId', async (t) => {
+    const { relay, cwd, sessionId, clientToken, hookToken } = await setup(t);
+    const created = await json(`${relay.url}/v1/hooks/requests`, {
+        method: 'POST',
+        headers: {
+            authorization: `Bearer ${hookToken}`,
+            'content-type': 'application/json',
+        },
+        body: JSON.stringify(hookBody(sessionId, {
+            action: { file_path: path.join(cwd, 'a.txt') },
+            nonce: 'd'.repeat(16),
+        })),
+    });
+    const decision = {
+        commandId: 'cmd-decision-1',
+        type: 'permission-decision',
+        requestId: created.body.requestId,
+        nonce: 'd'.repeat(16),
+        actionFingerprint: created.body.actionFingerprint,
+        decision: 'allow',
+    };
+    const first = await json(`${relay.url}/v1/sessions/${sessionId}/commands`, {
+        method: 'POST',
+        headers: {
+            authorization: `Bearer ${clientToken}`,
+            'content-type': 'application/json',
+        },
+        body: JSON.stringify(decision),
+    });
+    assert.equal(first.status, 201);
+    const duplicate = await json(`${relay.url}/v1/sessions/${sessionId}/commands`, {
+        method: 'POST',
+        headers: {
+            authorization: `Bearer ${clientToken}`,
+            'content-type': 'application/json',
+        },
+        body: JSON.stringify(decision),
+    });
+    assert.equal(duplicate.status, 200);
+    assert.equal(duplicate.body.duplicate, true);
+    const conflict = await json(`${relay.url}/v1/sessions/${sessionId}/commands`, {
+        method: 'POST',
+        headers: {
+            authorization: `Bearer ${clientToken}`,
+            'content-type': 'application/json',
+        },
+        body: JSON.stringify({ ...decision, decision: 'deny' }),
+    });
+    assert.equal(conflict.status, 409);
+    assert.equal(conflict.body.error, 'command_id_conflict');
+
+    const message = {
+        commandId: 'cmd-message-1',
+        content: 'hello',
+        expectedRevision: relay.sessions.get(sessionId).controlRevision,
+    };
+    const messageFirst = await json(`${relay.url}/v1/sessions/${sessionId}/messages`, {
+        method: 'POST',
+        headers: {
+            authorization: `Bearer ${clientToken}`,
+            'content-type': 'application/json',
+        },
+        body: JSON.stringify(message),
+    });
+    assert.equal(messageFirst.status, 201);
+    const messageDuplicate = await json(`${relay.url}/v1/sessions/${sessionId}/messages`, {
+        method: 'POST',
+        headers: {
+            authorization: `Bearer ${clientToken}`,
+            'content-type': 'application/json',
+        },
+        body: JSON.stringify(message),
+    });
+    assert.equal(messageDuplicate.status, 200);
+    assert.equal(messageDuplicate.body.duplicate, true);
+    const messageConflict = await json(`${relay.url}/v1/sessions/${sessionId}/messages`, {
+        method: 'POST',
+        headers: {
+            authorization: `Bearer ${clientToken}`,
+            'content-type': 'application/json',
+        },
+        body: JSON.stringify({ ...message, content: 'different' }),
+    });
+    assert.equal(messageConflict.status, 409);
 });
 
 test('managed high-risk Bash rejects phone allow but accepts a local decision', async (t) => {
@@ -376,6 +466,88 @@ test('managed API: client token, inbox and control', async (t) => {
     });
     assert.equal(second.status, 201);
     assert.deepEqual(second.body.allowedActions, ['stop', 'handoff']);
+});
+
+test('handoff moves a pending request to the computer', async (t) => {
+    const { relay, cwd, sessionId, clientToken, hookToken } = await setup(t);
+    const created = await json(`${relay.url}/v1/hooks/requests`, {
+        method: 'POST',
+        headers: {
+            authorization: `Bearer ${hookToken}`,
+            'content-type': 'application/json',
+        },
+        body: JSON.stringify(hookBody(sessionId, {
+            action: { file_path: path.join(cwd, 'a.txt') },
+            nonce: 'h'.repeat(16),
+        })),
+    });
+    assert.equal(created.status, 201);
+    const handoff = await json(`${relay.url}/v1/sessions/${sessionId}/commands`, {
+        method: 'POST',
+        headers: {
+            authorization: `Bearer ${clientToken}`,
+            'content-type': 'application/json',
+        },
+        body: JSON.stringify({ type: 'handoff', requestId: created.body.requestId }),
+    });
+    assert.equal(handoff.status, 201);
+    const phone = await json(`${relay.url}/v1/sessions/${sessionId}/commands`, {
+        method: 'POST',
+        headers: {
+            authorization: `Bearer ${clientToken}`,
+            'content-type': 'application/json',
+        },
+        body: JSON.stringify({
+            type: 'permission-decision',
+            requestId: created.body.requestId,
+            nonce: 'h'.repeat(16),
+            actionFingerprint: created.body.actionFingerprint,
+            decision: 'allow',
+        }),
+    });
+    assert.equal(phone.status, 403);
+    assert.equal(phone.body.error, 'decision_owner_mismatch');
+    const local = await json(`${relay.url}/v1/hooks/requests/${created.body.requestId}/decision`, {
+        method: 'POST',
+        headers: {
+            authorization: `Bearer ${hookToken}`,
+            'content-type': 'application/json',
+        },
+        body: JSON.stringify({
+            nonce: 'h'.repeat(16),
+            actionFingerprint: created.body.actionFingerprint,
+            decision: 'deny',
+        }),
+    });
+    assert.equal(local.status, 200);
+});
+
+test('a stale message revision is rejected after a control change', async (t) => {
+    const { relay, sessionId, clientToken } = await setup(t);
+    relay.setLocalPresence(sessionId, true);
+    relay.setLocalPresence(sessionId, false);
+    const stale = await json(`${relay.url}/v1/sessions/${sessionId}/messages`, {
+        method: 'POST',
+        headers: {
+            authorization: `Bearer ${clientToken}`,
+            'content-type': 'application/json',
+        },
+        body: JSON.stringify({ content: 'stale', expectedRevision: 1 }),
+    });
+    assert.equal(stale.status, 409);
+    assert.equal(stale.body.error, 'control_revision_stale');
+    const current = await json(`${relay.url}/v1/sessions/${sessionId}/messages`, {
+        method: 'POST',
+        headers: {
+            authorization: `Bearer ${clientToken}`,
+            'content-type': 'application/json',
+        },
+        body: JSON.stringify({
+            content: 'current',
+            expectedRevision: relay.sessions.get(sessionId).controlRevision,
+        }),
+    });
+    assert.equal(current.status, 201);
 });
 
 test('device revocation keeps the managed task and its hook alive', async (t) => {
