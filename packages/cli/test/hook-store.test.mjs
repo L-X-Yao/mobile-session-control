@@ -1,0 +1,293 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import {
+    HookStore,
+    actionFingerprint,
+    allowedActionsFor,
+    classifyRisk,
+} from '../../server/src/relay/hooks.mjs';
+
+const TOKEN = 'a'.repeat(64);
+const SESSION = 'sess_abcd1234';
+const TASK = 'tsk_abcd1234';
+
+function tempCwd(t) {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'msc-hook-'));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    return dir;
+}
+
+function makeStore(t, options = {}) {
+    const cwd = tempCwd(t);
+    let now = 1_000_000;
+    const store = new HookStore({
+        now: () => now,
+        ttlMs: options.ttlMs ?? 60_000,
+        burstLimit: options.burstLimit ?? 10,
+        burstWindowMs: options.burstWindowMs ?? 60_000,
+    });
+    store.registerTask({ sessionId: SESSION, taskId: TASK, hookToken: TOKEN, cwd });
+    return { store, cwd, advance: (ms) => { now += ms; } };
+}
+
+function create(store, overrides = {}) {
+    const counter = Math.random().toString(16).slice(2).padEnd(16, '0');
+    return store.createRequest({
+        token: TOKEN,
+        sessionId: SESSION,
+        nativeSessionId: 'native-uuid',
+        toolUseId: `toolu_${counter}`,
+        tool: 'Write',
+        action: { file_path: overrides.filePath ?? path.join(overrides.cwd, 'file.txt') },
+        nonce: `nonce_${counter}`,
+        ...overrides,
+    });
+}
+
+test('unknown, mismatched and duplicate hook tokens fail closed', (t) => {
+    const { store } = makeStore(t);
+    assert.throws(() => store.authenticate('b'.repeat(64)), /hook_unauthorized/);
+    assert.throws(() => store.authenticate('bad'), /hook_unauthorized/);
+    assert.throws(() => store.registerTask({
+        sessionId: SESSION, taskId: TASK, hookToken: TOKEN, cwd: '/tmp',
+    }), /TASK_ALREADY_REGISTERED/);
+    assert.throws(() => store.createRequest({
+        token: TOKEN,
+        sessionId: 'sess_other',
+        nativeSessionId: 'native-uuid',
+        toolUseId: 'toolu_1',
+        tool: 'Write',
+        action: { file_path: '/tmp/x' },
+        nonce: 'n'.repeat(16),
+    }), /hook_session_mismatch/);
+});
+
+test('read-only inside the task path is auto-allowed and consumed once', (t) => {
+    const { store, cwd } = makeStore(t);
+    const file = path.join(cwd, 'readme.txt');
+    const request = store.createRequest({
+        token: TOKEN,
+        sessionId: SESSION,
+        nativeSessionId: 'native-uuid',
+        toolUseId: 'toolu_read',
+        tool: 'Read',
+        action: { file_path: file },
+        nonce: 'nonce_read_000001',
+    });
+    assert.equal(request.risk, 'auto');
+    assert.equal(request.status, 'decided');
+    assert.equal(request.decision, 'allow_once');
+    assert.equal(request.actor, 'system');
+    assert.deepEqual(request.allowedActions, []);
+    const polled = store.poll({
+        token: TOKEN, requestId: request.requestId, nonce: 'nonce_read_000001',
+    });
+    assert.equal(polled.status, 'consumed');
+    assert.equal(polled.decision, 'allow_once');
+    assert.throws(() => store.poll({
+        token: TOKEN, requestId: request.requestId, nonce: 'nonce_read_000001',
+    }), /decision_consumed/);
+});
+
+test('write inside the task path is a medium phone decision', (t) => {
+    const { store, cwd } = makeStore(t);
+    const request = create(store, { cwd });
+    assert.equal(request.risk, 'medium');
+    assert.equal(request.status, 'pending');
+    assert.equal(request.pinnedOwner, 'phone');
+    assert.deepEqual(request.allowedActions, ['allow_once', 'deny', 'stop', 'handoff']);
+    assert.equal(store.poll({
+        token: TOKEN, requestId: request.requestId, nonce: request.nonce ?? 'nonce_unknown',
+    }).status, 'pending');
+});
+
+test('phone allow and deny resolve one pending request', (t) => {
+    const { store, cwd } = makeStore(t);
+    const allow = create(store, { cwd });
+    const decided = store.decidePhone({
+        requestId: allow.requestId,
+        nonce: allow.nonce,
+        actionFingerprint: allow.actionFingerprint,
+        decision: 'allow_once',
+    });
+    assert.equal(decided.status, 'decided');
+    assert.equal(decided.actor, 'user');
+    assert.equal(store.poll({
+        token: TOKEN, requestId: allow.requestId, nonce: allow.nonce,
+    }).decision, 'allow_once');
+
+    const deny = create(store, { cwd });
+    store.decidePhone({
+        requestId: deny.requestId,
+        nonce: deny.nonce,
+        actionFingerprint: deny.actionFingerprint,
+        decision: 'deny',
+    });
+    const polled = store.poll({ token: TOKEN, requestId: deny.requestId, nonce: deny.nonce });
+    assert.equal(polled.decision, 'deny');
+});
+
+test('nonce and fingerprint are bound to the request', (t) => {
+    const { store, cwd } = makeStore(t);
+    const request = create(store, { cwd });
+    assert.throws(() => store.decidePhone({
+        requestId: request.requestId,
+        nonce: 'wrong_nonce_00000',
+        actionFingerprint: request.actionFingerprint,
+        decision: 'allow_once',
+    }), /decision_nonce_invalid/);
+    assert.throws(() => store.decidePhone({
+        requestId: request.requestId,
+        nonce: request.nonce,
+        actionFingerprint: 'sha256:wrong',
+        decision: 'allow_once',
+    }), /action_fingerprint_mismatch/);
+    assert.throws(() => store.poll({
+        token: TOKEN, requestId: request.requestId, nonce: 'wrong_nonce_00000',
+    }), /decision_nonce_invalid/);
+});
+
+test('high-risk Bash cannot be phone-allowed, but the computer can allow it', (t) => {
+    const { store, cwd } = makeStore(t);
+    const request = create(store, {
+        cwd,
+        tool: 'Bash',
+        action: { command: 'touch a && rm b' },
+    });
+    assert.equal(request.risk, 'high');
+    assert.deepEqual(request.allowedActions, ['deny', 'stop', 'handoff']);
+    assert.throws(() => store.decidePhone({
+        requestId: request.requestId,
+        nonce: request.nonce,
+        actionFingerprint: request.actionFingerprint,
+        decision: 'allow_once',
+    }), /decision_forbidden/);
+    const local = store.decideLocal({
+        token: TOKEN,
+        requestId: request.requestId,
+        nonce: request.nonce,
+        actionFingerprint: request.actionFingerprint,
+        decision: 'allow_once',
+    });
+    assert.equal(local.actor, 'computer');
+    assert.equal(store.poll({
+        token: TOKEN, requestId: request.requestId, nonce: request.nonce,
+    }).decision, 'allow_once');
+});
+
+test('MCP tools, outside paths and unparseable Bash are never auto', () => {
+    const cwd = '/tmp/task';
+    assert.equal(classifyRisk({
+        tool: 'mcp__memory__store', action: {}, cwd,
+    }), 'trust_boundary');
+    assert.equal(classifyRisk({
+        tool: 'Read', action: { file_path: '/etc/passwd' }, cwd,
+    }), 'high');
+    assert.equal(classifyRisk({
+        tool: 'Bash', action: { command: 'claude --bg' }, cwd,
+    }), 'trust_boundary');
+    assert.equal(classifyRisk({
+        tool: 'Bash', action: { command: 'npm test' }, cwd,
+    }), 'medium');
+    assert.deepEqual(allowedActionsFor('medium', 'computer'), ['stop', 'handoff']);
+});
+
+test('computer-pinned requests reject phone decisions and accept local decisions', (t) => {
+    const { store, cwd } = makeStore(t);
+    store.setOwner(SESSION, 'computer');
+    const request = create(store, { cwd });
+    assert.equal(request.pinnedOwner, 'computer');
+    assert.deepEqual(request.allowedActions, ['stop', 'handoff']);
+    assert.throws(() => store.decidePhone({
+        requestId: request.requestId,
+        nonce: request.nonce,
+        actionFingerprint: request.actionFingerprint,
+        decision: 'deny',
+    }), /decision_owner_mismatch/);
+    store.decideLocal({
+        token: TOKEN,
+        requestId: request.requestId,
+        nonce: request.nonce,
+        actionFingerprint: request.actionFingerprint,
+        decision: 'deny',
+    });
+    assert.equal(store.poll({
+        token: TOKEN, requestId: request.requestId, nonce: request.nonce,
+    }).decision, 'deny');
+});
+
+test('expiry is visible and never becomes an allow', (t) => {
+    const { store, cwd, advance } = makeStore(t, { ttlMs: 1000 });
+    const request = create(store, { cwd });
+    advance(1001);
+    const polled = store.poll({ token: TOKEN, requestId: request.requestId, nonce: request.nonce });
+    assert.equal(polled.status, 'expired');
+    assert.equal(polled.decision, 'deny');
+    assert.throws(() => store.decidePhone({
+        requestId: request.requestId,
+        nonce: request.nonce,
+        actionFingerprint: request.actionFingerprint,
+        decision: 'allow_once',
+    }), /decision_not_pending/);
+    assert.ok(store.listEvents().some((event) => event.status === 'expired'));
+});
+
+test('a burst freezes later requests to computer-only', (t) => {
+    const { store, cwd } = makeStore(t, { burstLimit: 2 });
+    const first = create(store, { cwd });
+    const second = create(store, { cwd });
+    const third = create(store, { cwd });
+    assert.equal(first.frozen, false);
+    assert.equal(second.frozen, false);
+    assert.equal(third.frozen, true);
+    assert.equal(third.pinnedOwner, 'computer');
+    assert.deepEqual(third.allowedActions, ['stop', 'handoff']);
+    assert.throws(() => store.decidePhone({
+        requestId: third.requestId,
+        nonce: third.nonce,
+        actionFingerprint: third.actionFingerprint,
+        decision: 'allow_once',
+    }), /decision_owner_mismatch/);
+    store.decideLocal({
+        token: TOKEN,
+        requestId: third.requestId,
+        nonce: third.nonce,
+        actionFingerprint: third.actionFingerprint,
+        decision: 'allow_once',
+    });
+    assert.equal(store.poll({
+        token: TOKEN, requestId: third.requestId, nonce: third.nonce,
+    }).decision, 'allow_once');
+});
+
+test('revocation invalidates pending requests and the hook token', (t) => {
+    const { store, cwd } = makeStore(t);
+    const request = create(store, { cwd });
+    store.revokeSession(SESSION);
+    const pending = store.listForSession(SESSION).find((item) => item.requestId === request.requestId);
+    assert.equal(pending.status, 'revoked');
+    assert.ok(store.listEvents().some((event) => event.status === 'revoked'));
+    assert.throws(() => store.authenticate(TOKEN), /hook_unauthorized/);
+});
+
+test('action fingerprints are canonical across key order', () => {
+    const a = actionFingerprint({
+        sessionId: SESSION,
+        toolUseId: 'toolu_1',
+        tool: 'Write',
+        action: { file_path: '/tmp/x', content: 'abc' },
+        nonce: 'n'.repeat(16),
+    });
+    const b = actionFingerprint({
+        sessionId: SESSION,
+        toolUseId: 'toolu_1',
+        tool: 'Write',
+        action: { content: 'abc', file_path: '/tmp/x' },
+        nonce: 'n'.repeat(16),
+    });
+    assert.equal(a, b);
+    assert.match(a, /^sha256:[a-f0-9]{64}$/);
+});

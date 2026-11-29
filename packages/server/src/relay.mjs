@@ -21,6 +21,7 @@ import {
     STATE_VERSION, encryptState, hydrateSession, loadStateFile, loadStateKeyFile,
     serializeSession,
 } from './relay/state.mjs';
+import { HookStore } from './relay/hooks.mjs';
 
 
 function privatePushHost(host) {
@@ -200,7 +201,17 @@ function validateCommand(body) {
     if (!body || typeof body !== 'object' || Array.isArray(body)) return 'command_required';
     if (body.type === 'permission-decision') {
         if (!isText(body.requestId, 128)) return 'invalid_command_request_id';
-        if (body.decision !== 'allow' && body.decision !== 'deny') {
+        if (body.decision !== 'allow' && body.decision !== 'allow_once'
+            && body.decision !== 'deny') {
+            return 'invalid_command_decision';
+        }
+        if (body.nonce !== undefined && !isText(body.nonce, 128)) {
+            return 'invalid_command_decision';
+        }
+        if (body.actionFingerprint !== undefined && !isText(body.actionFingerprint, 200)) {
+            return 'invalid_command_decision';
+        }
+        if (body.reason !== undefined && !isText(body.reason, 500)) {
             return 'invalid_command_decision';
         }
         return null;
@@ -330,6 +341,7 @@ export async function createRelay({
     normalizeProviderCatalog(providerSource());
     const sessions = new Map();
     const tokens = new Map();
+    const hookStore = new HookStore();
     const rateBuckets = new Map();
     let pairingConsumed = Boolean(state?.pairingConsumed);
     const pushEndpoints = new Set(
@@ -744,6 +756,68 @@ export async function createRelay({
             return;
         }
 
+        if (parts[0] === 'v1' && parts[1] === 'hooks' && parts[2] === 'requests') {
+            const hookToken = bearerToken(req);
+            if (parts.length === 3 && req.method === 'POST') {
+                const body = await readBodyOrRespond(req, res);
+                if (!body) return;
+                try {
+                    const task = hookStore.authenticate(hookToken);
+                    const session = sessions.get(task.sessionId);
+                    if (!session) {
+                        sendJson(res, 404, { error: 'session_not_found' });
+                        return;
+                    }
+                    if (session.closedAt) {
+                        sendJson(res, 409, { error: 'session_closed' });
+                        return;
+                    }
+                    const request = hookStore.createRequest({ token: hookToken, ...body });
+                    appendManagedApproval(request);
+                    sendJson(res, 201, request);
+                } catch (error) {
+                    sendHookFailure(res, error);
+                }
+                return;
+            }
+            if (parts.length === 4 && req.method === 'GET') {
+                const nonce = url.searchParams.get('nonce') || '';
+                try {
+                    hookStore.authenticate(hookToken);
+                    const request = hookStore.getRequest(parts[3]);
+                    const result = hookStore.poll({
+                        token: hookToken, requestId: request.requestId, nonce,
+                    });
+                    if (result.status === 'pending') {
+                        sendJson(res, 202, result);
+                        return;
+                    }
+                    clearManagedApproval(request.requestId);
+                    sendJson(res, 200, result);
+                } catch (error) {
+                    sendHookFailure(res, error);
+                }
+                return;
+            }
+            if (parts.length === 5 && parts[4] === 'decision' && req.method === 'POST') {
+                const body = await readBodyOrRespond(req, res);
+                if (!body) return;
+                try {
+                    const request = hookStore.decideLocal({
+                        token: hookToken,
+                        requestId: parts[3],
+                        ...body,
+                    });
+                    sendJson(res, 200, request);
+                } catch (error) {
+                    sendHookFailure(res, error);
+                }
+                return;
+            }
+            sendJson(res, 404, { error: 'not_found' });
+            return;
+        }
+
         if (parts[0] !== 'v1' || parts[1] !== 'sessions') {
             sendJson(res, 404, { error: 'not_found' });
             return;
@@ -804,6 +878,9 @@ export async function createRelay({
                 },
                 createdAt: new Date().toISOString(),
                 closedAt: null,
+                kind: 'standard',
+                taskId: null,
+                managedCwd: null,
                 messages: [],
                 events: [],
                 commands: [],
@@ -970,6 +1047,24 @@ export async function createRelay({
             if (invalid) {
                 sendJson(res, 400, { error: invalid });
                 return;
+            }
+            if (body.type === 'permission-decision' && session.kind === 'managed') {
+                if (!isText(body.nonce, 128) || !isText(body.actionFingerprint, 200)) {
+                    sendJson(res, 400, { error: 'invalid_command_decision' });
+                    return;
+                }
+                try {
+                    hookStore.decidePhone({
+                        requestId: body.requestId,
+                        nonce: body.nonce,
+                        actionFingerprint: body.actionFingerprint,
+                        decision: body.decision === 'allow' ? 'allow_once' : body.decision,
+                        reason: body.reason ?? null,
+                    });
+                } catch (error) {
+                    sendHookFailure(res, error);
+                    return;
+                }
             }
             if (body.type === 'permission-decision'
                 && (session.pendingPermission !== body.requestId
@@ -1185,6 +1280,83 @@ export async function createRelay({
         sendJson(res, 404, { error: 'not_found' });
     }
 
+    function registerManagedTask({ sessionId, taskId, hookToken, cwd, owner = 'phone' }) {
+        const session = sessions.get(sessionId);
+        if (!session) throw new Error('session_not_found');
+        if (session.kind === 'managed') throw new Error('TASK_ALREADY_REGISTERED');
+        if (session.closedAt) throw new Error('session_closed');
+        const binding = hookStore.registerTask({
+            sessionId, taskId, hookToken, cwd, owner,
+        });
+        session.kind = 'managed';
+        session.taskId = taskId;
+        session.managedCwd = cwd;
+        persist();
+        return binding;
+    }
+
+    function sendHookFailure(res, error) {
+        const status = {
+            hook_unauthorized: 401,
+            hook_session_mismatch: 403,
+            decision_owner_mismatch: 403,
+            decision_forbidden: 403,
+            decision_not_found: 404,
+            decision_not_pending: 409,
+            decision_consumed: 409,
+            decision_nonce_invalid: 409,
+            action_fingerprint_mismatch: 409,
+            TASK_ALREADY_REGISTERED: 409,
+        }[error?.code] || 400;
+        sendJson(res, status, { error: error?.code || 'invalid_hook_request' });
+    }
+
+    function appendManagedApproval(request) {
+        const session = sessions.get(request.sessionId);
+        if (!session) throw Object.assign(new Error('session_not_found'), { code: 'session_not_found' });
+        if (session.closedAt) throw Object.assign(new Error('session_closed'), { code: 'session_closed' });
+        const seq = session.nextEventSeq;
+        session.nextEventSeq += 1;
+        const event = {
+            seq,
+            at: new Date().toISOString(),
+            type: 'permission-request',
+            requestId: request.requestId,
+            tool: request.tool,
+            detail: request.action?.command || request.tool,
+            action: request.action,
+            actionFingerprint: request.actionFingerprint,
+            risk: request.risk,
+            pinnedOwner: request.pinnedOwner,
+            allowedActions: request.allowedActions,
+            nonce: request.nonce,
+            status: 'pending',
+            expiresAt: request.expiresAt,
+        };
+        session.events.push(event);
+        session.pendingPermission = request.requestId;
+        session.pendingKind = 'permission';
+        session.seenPermissions.add(request.requestId);
+        notifyPush({
+            type: 'approval',
+            kind: 'permission',
+            sessionId: session.id,
+            requestId: request.requestId,
+        });
+        schedulePersist();
+        return seq;
+    }
+
+    function clearManagedApproval(requestId) {
+        const session = [...sessions.values()].find(
+            (candidate) => candidate.pendingPermission === requestId,
+        );
+        if (!session) return;
+        session.pendingPermission = null;
+        session.pendingKind = null;
+        schedulePersist();
+    }
+
     const server = http.createServer((req, res) => {
         handle(req, res).catch(() => {
             if (!res.headersSent) sendJson(res, 500, { error: 'internal' });
@@ -1207,6 +1379,7 @@ export async function createRelay({
         managerToken: manager,
         get providerCatalog() { return normalizeProviderCatalog(providerSource()); },
         sessions,
+        registerManagedTask,
         stateFile,
         get pairingConsumed() { return pairingConsumed; },
         get persistError() { return lastPersistError; },

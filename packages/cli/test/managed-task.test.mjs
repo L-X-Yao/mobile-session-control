@@ -58,6 +58,7 @@ test('createTaskRoot writes a private task, hook token and fail-closed settings'
     assert.equal(task.profileId, 'deepseek');
     assert.equal(task.state, 'starting');
     assert.equal(task.native.shortId, null);
+    assert.equal(task.relay, null);
     assert.equal(fs.statSync(paths.root).mode & 0o777, 0o700);
     assert.equal(fs.statSync(paths.taskFile).mode & 0o777, 0o600);
     assert.equal(fs.statSync(paths.hookTokenFile).mode & 0o777, 0o600);
@@ -74,10 +75,11 @@ test('createTaskRoot writes a private task, hook token and fail-closed settings'
     assert.equal(hook.hooks[0].timeout, 960);
     assert.equal(hook.hooks[0].onFailure, 'block');
     const script = fs.readFileSync(paths.hookScript, 'utf8');
-    assert.match(script, /process\.exit\(2\)/);
+    assert.match(script, /runHookMain/);
+    assert.match(script, /process\.exit/);
     const result = spawnSync(process.execPath, [paths.hookScript], { input: '', encoding: 'utf8' });
     assert.equal(result.status, 2);
-    assert.match(result.stderr, /msc hook not connected/);
+    assert.match(result.stderr, /MSC_HOOK_RELAY_NOT_CONFIGURED/);
     const loaded = readTaskRoot(stateHome, taskId);
     assert.equal(loaded.task.taskId, taskId);
     assert.equal(loaded.hookToken, token);

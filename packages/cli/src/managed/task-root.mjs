@@ -74,10 +74,13 @@ export function taskPaths(stateHome, taskId) {
 }
 
 function hookScript() {
+    const client = new URL('./hook-client.mjs', import.meta.url).href;
     return `#!/usr/bin/env node
-// Fail-closed placeholder until the relay hook client is wired.
-process.stderr.write('msc hook not connected\\n');
-process.exit(2);
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { runHookMain } from ${JSON.stringify(client)};
+const taskRoot = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
+process.exit(await runHookMain({ taskRoot }));
 `;
 }
 
@@ -121,6 +124,7 @@ export function createTaskRoot({
         model,
         profileConfigPath,
         native: { shortId: null, sessionId: null, pid: null },
+        relay: null,
         state: 'starting',
         createdAt,
         updatedAt: createdAt,
@@ -168,6 +172,24 @@ export function readTaskRoot(stateHome, taskId) {
 export function writeTask(taskFile, task, now = new Date()) {
     task.updatedAt = now.toISOString();
     privateFile(taskFile, `${JSON.stringify(task, null, 2)}\n`);
+}
+
+export function setRelayBinding(taskFile, { url, sessionId }) {
+    let parsed;
+    try {
+        parsed = new URL(url);
+    } catch {
+        fail('RELAY_URL_INVALID');
+    }
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') fail('RELAY_URL_INVALID');
+    if (parsed.username || parsed.password) fail('RELAY_URL_INVALID');
+    if (typeof sessionId !== 'string' || !/^sess_[a-f0-9]{8,64}$/.test(sessionId)) {
+        fail('RELAY_SESSION_INVALID');
+    }
+    const task = readJson(taskFile);
+    task.relay = { url: parsed.origin + parsed.pathname.replace(/\/$/, ''), sessionId };
+    writeTask(taskFile, task);
+    return task.relay;
 }
 
 export function listTaskRoots(stateHome) {
