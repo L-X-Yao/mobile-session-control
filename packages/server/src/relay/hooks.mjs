@@ -327,7 +327,7 @@ function referencesTrustMaterial(action) {
     } catch {
         return true;
     }
-    return /hook\.token|\/v1\/(?:hooks|sessions|groups)\b|groupToken|relaySessionId|\/tasks\/tsk_[a-f0-9]|\bmsc\s+(?:group|start|trust|list|inbox|decide|stop|attach|--)\b|permission\s*(?:mode|override)|dangerously-skip-permissions|bypassPermissions|allowedTools|\.claude\/settings|\/hooks\/settings\.json/i
+    return /hook\.token|\/v1\/(?:hooks|sessions|groups|inbox|pair|providers|metrics|device|tokens)\b|https?:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?|groupToken|relaySessionId|\/tasks\/tsk_[a-f0-9]|\bmsc\s+(?:group|start|trust|list|inbox|decide|stop|attach|--)\b|permission\s*(?:mode|override)|policy\s*override|dangerously-skip-permissions|bypassPermissions|allowedTools|\bMSC_[A-Z0-9_]+\b|\.claude\/settings|\/hooks\/settings\.json/i
         .test(serialized);
 }
 
@@ -484,15 +484,21 @@ export class HookStore {
         }
     }
 
-    escalate(request, trigger) {
+    escalate(request, trigger, {
+        parentDecision = 'none',
+        decision = null,
+        reason = null,
+    } = {}) {
         if (request.status !== 'pending_parent') return null;
         const task = this.tasksBySession.get(request.sessionId);
         const owner = trigger === 'parent_unavailable' && task?.owner === 'computer'
             ? 'computer' : (task?.owner === 'computer' ? 'computer' : 'phone');
         request.status = 'user_pending';
         request.trigger = trigger;
-        request.parentDecision = 'none';
-        request.pinnedOwner = request.risk === 'question' ? owner : owner;
+        request.parentDecision = parentDecision;
+        if (decision !== null) request.decision = decision;
+        if (reason !== null) request.parentReason = reason;
+        request.pinnedOwner = owner;
         request.allowedActions = groupUserAllowedActions(request.risk, request.pinnedOwner);
         const group = this.groupForSession?.(request.sessionId) || null;
         const windowMs = Number.isSafeInteger(request.userWindowMs) && request.userWindowMs > 0
@@ -696,11 +702,39 @@ export class HookStore {
         return copy;
     }
 
+    groupBindingInvalid(request) {
+        if (!request.groupId) return false;
+        const group = this.groupForSession?.(request.sessionId) || null;
+        return !group || group.invalid === true || group.state === 'closed';
+    }
+
+    revokeInvalidGroup(request) {
+        if (['consumed', 'expired', 'revoked'].includes(request.status)) return;
+        request.status = 'revoked';
+        request.decision = 'deny';
+        request.reason = 'group_child_mismatch';
+        this.record(request, 'revoked', 'system');
+        this.emitTransition({
+            type: 'group-invalidated',
+            request: this.publicRequest(request),
+        });
+    }
+
     poll({ token, requestId, nonce }) {
         const task = this.authenticate(token);
         const request = this.getRequest(requestId);
         if (request.sessionId !== task.sessionId) fail('hook_session_mismatch', 403);
         if (request.nonce !== nonce) fail('decision_nonce_invalid', 409);
+        if (this.groupBindingInvalid(request)) {
+            this.revokeInvalidGroup(request);
+            return {
+                status: 'revoked',
+                requestId: request.requestId,
+                decision: 'deny',
+                reason: 'group_child_mismatch',
+                actionFingerprint: request.actionFingerprint,
+            };
+        }
         this.expire();
         if (request.status === 'consumed') fail('decision_consumed', 409);
         if (request.status === 'decided') {
@@ -735,6 +769,7 @@ export class HookStore {
         const task = this.authenticate(token);
         const request = this.getRequest(requestId);
         if (request.sessionId !== task.sessionId) fail('hook_session_mismatch', 403);
+        if (this.groupBindingInvalid(request)) fail('group_child_mismatch', 409);
         if (request.nonce !== nonce) fail('decision_nonce_invalid', 409);
         if (request.actionFingerprint !== fingerprint) fail('action_fingerprint_mismatch', 409);
         if (!['pending', 'pending_parent', 'user_pending'].includes(request.status)) {
@@ -772,6 +807,7 @@ export class HookStore {
 
     handoff({ requestId }) {
         const request = this.getRequest(requestId);
+        if (this.groupBindingInvalid(request)) fail('group_child_mismatch', 409);
         if (!['pending', 'user_pending'].includes(request.status)) {
             fail('decision_not_pending', 409);
         }
@@ -785,6 +821,7 @@ export class HookStore {
 
     answerQuestion({ requestId, answers }) {
         const request = this.getRequest(requestId);
+        if (this.groupBindingInvalid(request)) fail('group_child_mismatch', 409);
         if (request.kind !== 'question') fail('question_not_pending', 409);
         if (!['pending', 'user_pending'].includes(request.status)) {
             fail('decision_not_pending', 409);
@@ -815,6 +852,7 @@ export class HookStore {
 
     decidePhone({ requestId, nonce, actionFingerprint: fingerprint, decision, reason = null }) {
         const request = this.getRequest(requestId);
+        if (this.groupBindingInvalid(request)) fail('group_child_mismatch', 409);
         if (request.nonce !== nonce) fail('decision_nonce_invalid', 409);
         if (request.actionFingerprint !== fingerprint) fail('action_fingerprint_mismatch', 409);
         if (!['pending', 'user_pending'].includes(request.status)) {
@@ -848,6 +886,7 @@ export class HookStore {
         const request = this.getRequest(requestId);
         if (!request.groupId || request.groupId !== groupId) fail('request_not_child', 404);
         if (request.parentSessionId !== parentSessionId) fail('request_not_child', 404);
+        if (this.groupBindingInvalid(request)) fail('group_child_mismatch', 409);
         if (request.status !== 'pending_parent') fail('decision_not_pending', 409);
         if (request.pinnedOwner !== 'parent' || request.handedOff) {
             fail('decision_owner_mismatch', 403);
@@ -859,8 +898,11 @@ export class HookStore {
             fail('parent_timeout', 409);
         }
         if (decision === 'escalate') {
-            this.escalate(request, 'parent_escalated');
-            if (reason) request.parentReason = reason;
+            this.escalate(request, 'parent_escalated', {
+                parentDecision: 'escalate',
+                decision: 'escalate',
+                reason,
+            });
             return this.publicRequest(request);
         }
         if (request.kind === 'question') {

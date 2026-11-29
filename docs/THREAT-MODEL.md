@@ -99,6 +99,9 @@ listener or a cloud dependency.
 - Group pause/resume/close/rotate are local file changes and reach the relay on
   the next registry scan (2 seconds). The relay has no separate group-state
   push path.
+- A root realpath change revokes an already pending or decided group request;
+  a failed automatic token rotation marks the parent failed and reports
+  `parent_unavailable` until a later scan succeeds.
 - After the parent session closes, the group stays registered but its token
   cannot read, decide or stop; it is inert until the computer closes or rotates
   the group. The registry can still sync that local close/rotation.

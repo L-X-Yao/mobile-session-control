@@ -133,6 +133,7 @@ export class ManagedRegistry {
         const next = { ...task, native: { ...(task.native || {}) } };
         let changed = false;
         if (agent) {
+            let rotationFailed = false;
             if (task.native?.shortId && task.native.shortId !== agent.id
                 && task.group?.role === 'parent') {
                 // The parent native session restarted under the same task
@@ -142,8 +143,19 @@ export class ManagedRegistry {
                     rotateGroupToken(this.stateHome, task.group.groupId, { now: this.now() });
                     this.onLog(`managed group ${task.group.groupId} token rotated after parent restart`);
                 } catch (error) {
+                    rotationFailed = true;
                     this.onLog(`managed group rotate failed: ${error.code || error.message}`);
                 }
+            }
+            if (rotationFailed) {
+                // Do not switch the parent to the new native identity while
+                // the old token is still valid. Mark the task failed so the
+                // relay reports parent_unavailable until rotation succeeds.
+                next.state = 'failed';
+                next.reasonCode = 'group_rotation_failed';
+                next.reasonMessage = 'Group token rotation failed';
+                writeTask(paths.taskFile, next, this.now());
+                return { task: next, paths, hookToken, env, changed: true };
             }
             const nextNative = {
                 shortId: agent.id,

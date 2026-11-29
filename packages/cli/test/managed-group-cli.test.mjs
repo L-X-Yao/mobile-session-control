@@ -166,6 +166,23 @@ test('add-child refuses a live child that would keep the old hook window', async
     );
     assert.notEqual(added.status, 0);
     assert.equal(added.stderr.trim(), 'MSC_GROUP_CHILD_RUNNING_RESTART');
+
+    task.state = 'completed';
+    fs.writeFileSync(env.child.paths.taskFile, `${JSON.stringify(task, null, 2)}\n`, { mode: 0o600 });
+    const completed = await runCli(
+        ['group', 'add-child', env.parent.task.taskId, env.child.task.taskId],
+        env.env, env.tmp,
+    );
+    assert.notEqual(completed.status, 0);
+    assert.equal(completed.stderr.trim(), 'MSC_GROUP_CHILD_RUNNING_RESTART');
+
+    task.state = 'stopped';
+    fs.writeFileSync(env.child.paths.taskFile, `${JSON.stringify(task, null, 2)}\n`, { mode: 0o600 });
+    const stopped = await runCli(
+        ['group', 'add-child', env.parent.task.taskId, env.child.task.taskId],
+        env.env, env.tmp,
+    );
+    assert.equal(stopped.status, 0, stopped.stderr);
 });
 
 test('registry rotates the group token when the parent native session changes', async (t) => {
@@ -214,6 +231,73 @@ test('registry rotates the group token when the parent native session changes', 
         registered.tokenHash,
         crypto.createHash('sha256').update(after.groupToken).digest('hex'),
     );
+});
+
+test('a failed rotation fails the parent closed until the token can rotate', async (t) => {
+    const env = await setup(t);
+    const created = await runCli(
+        ['group', 'create', '--parent', env.parent.task.taskId], env.env, env.tmp,
+    );
+    assert.equal(created.status, 0, created.stderr);
+    const added = await runCli(
+        ['group', 'add-child', env.parent.task.taskId, env.child.task.taskId],
+        env.env, env.tmp,
+    );
+    assert.equal(added.status, 0, added.stderr);
+    const before = readGroupForTask(env.stateHome, env.parent.task.taskId);
+    const task = JSON.parse(fs.readFileSync(env.parent.paths.taskFile, 'utf8'));
+    task.state = 'running';
+    task.native = { ...task.native, shortId: 'deadbeef' };
+    fs.writeFileSync(env.parent.paths.taskFile, `${JSON.stringify(task, null, 2)}\n`, { mode: 0o600 });
+    const groupFile = path.join(env.stateHome, 'tasks', env.parent.task.taskId, 'group.json');
+    fs.chmodSync(groupFile, 0o400);
+    const registry = new ManagedRegistry({
+        stateHome: env.stateHome,
+        relayUrl: env.relay.url,
+        managerToken: env.relay.managerToken,
+        claudePath: '/bin/true',
+        envForTask: () => ({}),
+        registerManagedTask: () => { throw new Error('already registered'); },
+        listAgents: () => [
+            {
+                kind: 'background', id: 'cafebabe', name: 'msc-ds',
+                status: 'busy', sessionId: 'native-parent-new',
+            },
+            {
+                kind: 'background', id: 'feedface', name: 'msc-kimi',
+                status: 'busy', sessionId: 'native-child',
+            },
+        ],
+        registerGroup: (payload) => env.relay.registerGroup(payload),
+        updateState: (state) => env.relay.setManagedState(state.sessionId, state),
+        scanMs: 60_000,
+        onLog: () => {},
+    });
+    await registry.scan();
+    const failedTask = JSON.parse(fs.readFileSync(env.parent.paths.taskFile, 'utf8'));
+    assert.equal(failedTask.state, 'failed');
+    assert.equal(failedTask.reasonCode, 'group_rotation_failed');
+    assert.equal(env.relay.sessions.get(env.parent.session.sessionId).managedState, 'failed');
+    const unchanged = readGroupForTask(env.stateHome, env.parent.task.taskId);
+    assert.equal(unchanged.groupToken, before.groupToken);
+    const stale = await json(`${env.relay.url}/v1/groups/${before.groupId}`, {
+        headers: { authorization: `Bearer ${before.groupToken}` },
+    });
+    assert.equal(stale.status, 409);
+    assert.equal(stale.body.error, 'parent_unavailable');
+
+    fs.chmodSync(groupFile, 0o600);
+    await registry.scan();
+    const recovered = readGroupForTask(env.stateHome, env.parent.task.taskId);
+    assert.notEqual(recovered.groupToken, before.groupToken);
+    const fresh = await json(`${env.relay.url}/v1/groups/${before.groupId}`, {
+        headers: { authorization: `Bearer ${recovered.groupToken}` },
+    });
+    assert.equal(fresh.status, 200);
+    const old = await json(`${env.relay.url}/v1/groups/${before.groupId}`, {
+        headers: { authorization: `Bearer ${before.groupToken}` },
+    });
+    assert.equal(old.status, 401);
 });
 
 test('group rejects outside-root children, duplicate parents and invalid transitions', async (t) => {

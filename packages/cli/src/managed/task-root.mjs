@@ -433,11 +433,11 @@ export function addGroupChild(stateHome, { parent, child, now = new Date() }) {
     const childItem = findTaskRef(stateHome, child);
     const childTask = childItem.task;
     if (childTask.taskId === group.parentTaskId) fail('MSC_GROUP_SELF_CHILD');
-    if (childTask.native?.shortId
-        && !['stopped', 'completed', 'failed'].includes(childTask.state)) {
-        // A live native session may keep its 960-second settings in memory.
-        // Refuse the group binding rather than run a 990-second TTL against a
-        // 960-second hook.
+    if (childTask.native?.shortId && childTask.state !== 'stopped') {
+        // Only a task the registry has already observed as stopped is safe:
+        // `completed`/`failed` can still have a live background agent that
+        // keeps its old 960-second hook settings in memory. Refuse rather than
+        // run a 990-second TTL against a 960-second hook.
         fail('MSC_GROUP_CHILD_RUNNING_RESTART');
     }
     if (group.children.includes(childTask.taskId)) fail('MSC_GROUP_CHILD_EXISTS');

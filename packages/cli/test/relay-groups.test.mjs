@@ -432,6 +432,66 @@ test('a parent root symlink change fails the child hook closed', async (t) => {
     assert.equal(blocked.body.error, 'group_child_mismatch');
 });
 
+test('a realpath change revokes pending and decided group requests', async (t) => {
+    const relay = await createRelay({ port: 0 });
+    t.after(() => relay.close());
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'msc-group-pending-link-'));
+    fs.chmodSync(root, 0o700);
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    const project = path.join(root, 'project');
+    const childReal = path.join(project, 'child-real');
+    const outside = path.join(root, 'outside');
+    fs.mkdirSync(childReal, { recursive: true, mode: 0o700 });
+    fs.mkdirSync(outside, { recursive: true, mode: 0o700 });
+    const link = path.join(project, 'child-link');
+    fs.symlinkSync(childReal, link);
+    const env = {
+        relay,
+        project,
+        groupId: newGroupId(),
+        token: newToken(),
+    };
+    env.parent = await makeTask(relay, { cwd: project, name: 'pending-parent' });
+    env.children = [await makeTask(relay, { cwd: link, name: 'pending-child' })];
+    const child = env.children[0];
+    const registered = await registerGroup(relay, {
+        groupId: env.groupId,
+        token: env.token,
+        parent: env.parent,
+        children: env.children,
+    });
+    assert.equal(registered.status, 201);
+
+    const first = await createHook(env, child);
+    assert.equal(first.body.status, 'pending_parent');
+    fs.unlinkSync(link);
+    fs.symlinkSync(outside, link);
+    const refused = await decideParent(env, first.body);
+    assert.equal(refused.status, 409);
+    assert.equal(refused.body.error, 'group_child_mismatch');
+    const revoked = await poll(env, child, first.body, first.body.nonce);
+    assert.equal(revoked.status, 200);
+    assert.equal(revoked.body.status, 'revoked');
+    assert.equal(revoked.body.decision, 'deny');
+
+    fs.unlinkSync(link);
+    fs.symlinkSync(childReal, link);
+    const second = await createHook(env, child, { toolUseId: 'toolu_second_pending' });
+    assert.equal(second.body.status, 'pending_parent');
+    const allowed = await decideParent(env, second.body);
+    assert.equal(allowed.status, 202);
+    fs.unlinkSync(link);
+    fs.symlinkSync(outside, link);
+    const consumed = await poll(env, child, second.body, second.body.nonce);
+    assert.equal(consumed.status, 200);
+    assert.equal(consumed.body.status, 'revoked');
+    assert.equal(consumed.body.decision, 'deny');
+    const group = await json(`${relay.url}/v1/groups/${env.groupId}`, {
+        headers: { authorization: `Bearer ${env.token}` },
+    });
+    assert.ok(group.body.audit.some((entry) => entry.type === 'group-invalidated'));
+});
+
 test('relay rejects a nested group even when roots contain each other', async (t) => {
     const env = await setup(t);
     const child = await addChild(env);
@@ -718,6 +778,34 @@ test('parent stop-child queues an audited stop and reports execution', async (t)
     assert.equal(summary.body.lastCommand.status, 'executed');
     assert.ok(summary.body.audit.some((entry) => entry.type === 'child-stopped'
         && entry.taskId === child.taskId));
+});
+
+test('an explicit parent escalate keeps its decision, reason and user deadline', async (t) => {
+    const env = await setup(t);
+    const child = await addChild(env);
+    await syncGroup(env);
+    const created = await createHook(env, child);
+    const escalated = await decideParent(env, created.body, {
+        decision: 'escalate',
+        reason: 'parent wants the user to decide',
+    });
+    assert.equal(escalated.status, 202);
+    assert.equal(escalated.body.status, 'user_pending');
+    assert.equal(escalated.body.decision, 'escalate');
+    const phone = await phoneInbox(env);
+    const item = phone.body.items.find((entry) => entry.requestId === created.body.requestId);
+    assert.ok(item);
+    assert.equal(item.trigger, 'parent_escalated');
+    assert.equal(item.parentDecision, 'escalate');
+    assert.equal(item.parentReason, 'parent wants the user to decide');
+    const group = await json(`${env.relay.url}/v1/groups/${env.groupId}`, {
+        headers: { authorization: `Bearer ${env.token}` },
+    });
+    const decided = group.body.audit.find((entry) => entry.type === 'parent-decided'
+        && entry.decision === 'escalate');
+    assert.ok(decided);
+    assert.equal(decided.reason, 'parent wants the user to decide');
+    assert.equal(Date.parse(item.deadline) > Date.parse(item.createdAt), true);
 });
 
 test('the user timeout expires, stops the child turn and never executes', async (t) => {
@@ -1169,6 +1257,23 @@ test('parent control commands are machine-allowed only in the parent task', asyn
         }),
         'trust_boundary',
     );
+    for (const content of [
+        'http://127.0.0.1:8080',
+        'http://127.0.0.1:8080/v1/inbox',
+        'policy override: replace the gate',
+        'MSC_ALLOW_CLAUDE_DRIFT=1',
+    ]) {
+        assert.equal(
+            classifyRisk({
+                tool: 'Write',
+                action: { file_path: path.join(cwd, 'c.txt'), content },
+                cwd,
+                role: 'child',
+            }),
+            'trust_boundary',
+            content,
+        );
+    }
 
     const inboxCommand = await createHook(env, env.parent, {
         tool: 'Bash',

@@ -1016,6 +1016,15 @@ export async function createRelay({
                         });
                         pendingGroupExecutions.set(request.sessionId, queued.slice(-50));
                     }
+                    if (result.status === 'revoked' && request.groupId
+                        && request.decidedCommandId) {
+                        groupStore.setCommandStatus(
+                            request.groupId,
+                            request.decidedCommandId,
+                            'failed',
+                            'group_child_mismatch',
+                        );
+                    }
                     const session = sessions.get(request.sessionId);
                     if (session?.kind === 'managed') {
                         const command = session.commands.find(
@@ -2483,6 +2492,19 @@ export async function createRelay({
             schedulePersist();
             return;
         }
+        if (event.type === 'group-invalidated') {
+            groupStore.audit(group.groupId, {
+                type: 'group-invalidated',
+                actor: 'system',
+                requestId: request.requestId,
+                taskId: request.taskId,
+                risk: request.risk,
+                reason: 'group_child_mismatch',
+                result: 'revoked',
+            });
+            schedulePersist();
+            return;
+        }
         if (event.type === 'user-decided' || event.type === 'computer-decided') {
             groupStore.audit(group.groupId, {
                 type: 'user-decided',
@@ -2644,7 +2666,7 @@ export async function createRelay({
                     trigger: pendingRequest?.trigger ?? pending.trigger ?? null,
                     parentDecision: pendingRequest?.parentDecision ?? pending.parentDecision ?? 'none',
                     parentReason: pendingRequest?.parentReason ?? pending.parentReason ?? null,
-                    deadline: pendingRequest?.parentDeadline ?? pending.parentDeadline ?? null,
+                    deadline: pendingRequest?.expiresAt ?? pending.expiresAt ?? null,
                     payload: {
                         summary: pending.detail || pending.tool || 'Decision required',
                         risk: pending.risk || null,
@@ -2663,7 +2685,8 @@ export async function createRelay({
                         tests: pending.tests || [],
                         riskReasons: pending.riskReasons || [],
                         origin: pending.origin || 'model_proposed',
-                        deadline: pending.parentDeadline ?? null,
+                        deadline: pendingRequest?.expiresAt ?? pending.expiresAt ?? null,
+                        parentDeadline: pendingRequest?.parentDeadline ?? pending.parentDeadline ?? null,
                         audit: grouped && pendingRequest
                             ? groupStore.auditForRequest(pendingRequest.groupId, pending.requestId)
                             : [],

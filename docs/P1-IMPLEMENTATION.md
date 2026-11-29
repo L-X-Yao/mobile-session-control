@@ -22,10 +22,14 @@ Status: implemented offline. This note records what shipped for the frozen
   also rotates automatically when it observes a new native short ID for the
   same parent task root. Either path replaces the token and increments the
   revision; the old token then returns `group_auth_failed`.
-- `add-child` refuses a task with a live native session (`shortId` present and
-  state not stopped/completed/failed): a running Claude may keep its old
-  960-second hook settings, so the 990-second group TTL cannot be guaranteed.
-  Restart the child, then add it.
+- Starting a parent as a brand-new task root does not copy `group.json`
+  automatically; recreate the group (or move the private group record) for
+  that new root. The old root's group becomes parent-unavailable.
+- `add-child` refuses any task that still has a native `shortId` unless the
+  registry already observed it as `stopped`. `completed`/`failed` are not
+  proof the background agent exited, so a running Claude may keep its old
+  960-second hook settings and the 990-second group TTL cannot be guaranteed.
+  Stop the child, then add it.
 - When the parent session is closed or stopped, group-token APIs return
   `parent_unavailable`; the old token cannot read the inbox, decide or stop a
   child. Manager registration still accepts pause/close/rotate updates from the
@@ -84,6 +88,9 @@ settings until restart.
 - Handoff is available only for phone-visible cards; a phone handoff cannot
   take a parent-pending request. A parent decision requires the request to
   remain parent-pinned.
+- An explicit parent escalate records `parentDecision=escalate`, the parent
+  reason and the user deadline from the escalation; the card deadline is the
+  user deadline, not the earlier 90-second parent deadline.
 - Group command status is `accepted` until the child hook consumes it
   (`consumed`), and becomes `executed` only when the child emits its next
   transcript event; a denial follows the same evidence rule.
@@ -93,9 +100,15 @@ settings until restart.
   computer decision clear the freeze.
 - Group close revokes pending group cards; children keep running and revert to
   the P0 phone/computer path.
-- Parent and child root realpaths are revalidated at registration and at every
-  child hook request; a symlink/root change fails the hook closed. The relay
-  also rejects nested groups (a child that is another group's parent).
+- Parent and child root realpaths are revalidated at registration, at every
+  child hook request, before any parent/phone/computer decision and before the
+  hook consumes a decision. A change revokes the pending/decided request and
+  the hook denies; an already-decided command is marked failed. The relay also
+  rejects nested groups (a child that is another group's parent).
+- If automatic token rotation fails, the parent task is marked failed
+  (`group_rotation_failed`) and the relay reports `parent_unavailable`; the old
+  token is not silently kept usable. The registry retries rotation on later
+  scans.
 - A user-timeout stop signal is persisted with relay state, so a restart before
   the registry collects it does not lose the child stop.
 
