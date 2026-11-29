@@ -1160,6 +1160,10 @@ export async function createRelay({
                 sendJson(res, 409, { error: 'session_closed' });
                 return;
             }
+            if (session.kind === 'managed' && session.localPresent && body.type !== 'stop') {
+                sendJson(res, 403, { error: 'control_denied' });
+                return;
+            }
             const invalid = validateCommand(body);
             if (invalid) {
                 sendJson(res, 400, { error: invalid });
@@ -1248,6 +1252,10 @@ export async function createRelay({
             if (!body) return;
             if (session.closedAt) {
                 sendJson(res, 409, { error: 'session_closed' });
+                return;
+            }
+            if (session.kind === 'managed' && session.localPresent) {
+                sendJson(res, 403, { error: 'control_denied' });
                 return;
             }
             if (typeof body.content !== 'string' || body.content.length === 0
@@ -1599,12 +1607,35 @@ export async function createRelay({
     function readManagedInput(sessionId) {
         const session = sessions.get(sessionId);
         if (!session || session.kind !== 'managed' || session.closedAt) return null;
+        const commands = session.commands.filter((command) => command.seq > session.workerCommandSeq);
+        if (session.localPresent) {
+            return {
+                messages: [],
+                commands: commands.filter((command) => command.type === 'stop'),
+                messageSeq: session.nextMessageSeq - 1,
+                commandSeq: session.nextCommandSeq - 1,
+            };
+        }
         return {
             messages: session.messages.filter((message) => message.seq > session.workerMessageSeq),
-            commands: session.commands.filter((command) => command.seq > session.workerCommandSeq),
+            commands,
             messageSeq: session.nextMessageSeq - 1,
             commandSeq: session.nextCommandSeq - 1,
         };
+    }
+
+    function setLocalPresence(sessionId, localPresent) {
+        const session = sessions.get(sessionId);
+        if (!session || session.kind !== 'managed') return false;
+        const next = Boolean(localPresent);
+        if (session.localPresent === next) return true;
+        session.localPresent = next;
+        if (next) {
+            session.controlOwner = 'computer';
+            session.controlRevision += 1;
+        }
+        persist();
+        return true;
     }
 
     function ackManagedInput(sessionId, { messageSeq, commandSeq }) {
@@ -1664,6 +1695,7 @@ export async function createRelay({
         appendManagedEvent,
         readManagedInput,
         ackManagedInput,
+        setLocalPresence,
         stateFile,
         get pairingConsumed() { return pairingConsumed; },
         get persistError() { return lastPersistError; },

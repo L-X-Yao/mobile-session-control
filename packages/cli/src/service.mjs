@@ -406,6 +406,9 @@ export async function runService(config) {
                 },
                 registerManagedTask: (binding) => relay.registerManagedTask(binding),
                 updateState: (state) => relay.setManagedState(state.sessionId, state),
+                updatePresence: (presence) => relay.setLocalPresence(
+                    presence.sessionId, presence.localPresent,
+                ),
                 appendEvent: (sessionId, event) => relay.appendManagedEvent(sessionId, event),
                 pumpInput: (task, env) => managedInput.pump(task, env),
                 scanMs: 2000,

@@ -24,6 +24,7 @@ export class ManagedRegistry {
         listAgents = listBackgroundAgents,
         appendEvent = null,
         updateState = null,
+        updatePresence = null,
         pumpInput = null,
         scanMs = 2000,
         staleStartMs = 30000,
@@ -50,6 +51,7 @@ export class ManagedRegistry {
         this.listAgents = listAgents;
         this.appendEvent = appendEvent;
         this.updateState = updateState;
+        this.updatePresence = updatePresence;
         this.pumpInput = pumpInput;
         this.transcripts = new Map();
         this.scanMs = scanMs;
@@ -149,6 +151,15 @@ export class ManagedRegistry {
         return { task: next, paths, hookToken, env, changed };
     }
 
+    hasPresence(paths) {
+        try {
+            const stat = fs.statSync(paths.presenceFile);
+            return this.now().getTime() - stat.mtimeMs < 15000;
+        } catch {
+            return false;
+        }
+    }
+
     transcriptPath(task, env) {
         if (!env?.CLAUDE_CONFIG_DIR || !task.native?.sessionId) return null;
         const projectDir = task.cwd.replace(/[^A-Za-z0-9_-]/g, '-');
@@ -244,6 +255,12 @@ export class ManagedRegistry {
                             state: reconciled.task.state,
                             reasonCode: reconciled.task.reasonCode || null,
                             reasonMessage: reconciled.task.reasonMessage || null,
+                        });
+                    }
+                    if (this.updatePresence && reconciled.task.relay?.sessionId) {
+                        this.updatePresence({
+                            sessionId: reconciled.task.relay.sessionId,
+                            localPresent: this.hasPresence(reconciled.paths),
                         });
                     }
                     this.ingestTranscript(reconciled.task, reconciled.env);

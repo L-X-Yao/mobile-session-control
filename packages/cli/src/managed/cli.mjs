@@ -4,7 +4,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { execFileSync, spawnSync } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { validateNativeProfiles, readProfileKey, profileProviderEnv } from '../native/profiles.mjs';
 import {
     createTaskRoot,
@@ -237,19 +237,39 @@ function commandStop(stateHome, options, positional) {
     printTask(task);
 }
 
-function commandAttach(stateHome, positional) {
+async function commandAttach(stateHome, positional) {
     const { task, paths } = findTask(stateHome, positional[0]);
     const profiles = loadProfiles(task.profileConfigPath, process.env.HOME);
     const profile = profiles.find((item) => item.id === task.profileId);
     if (!profile) fail('MSC_PROFILE_NOT_FOUND');
     if (!task.native?.shortId) fail('MSC_NATIVE_SESSION_MISSING');
     const env = managedEnv({ stateHome, profile, taskRoot: paths });
-    const result = spawnSync(resolveClaudePath(), attachArgs(task.native.shortId), {
-        env,
-        cwd: task.cwd,
-        stdio: 'inherit',
-    });
-    if (result.status !== 0) fail('MSC_ATTACH_FAILED');
+    const presence = () => {
+        fs.writeFileSync(paths.presenceFile, `${JSON.stringify({
+            taskId: task.taskId,
+            pid: process.pid,
+            at: new Date().toISOString(),
+        })}\n`, { mode: 0o600 });
+        fs.chmodSync(paths.presenceFile, 0o600);
+    };
+    presence();
+    const heartbeat = setInterval(presence, 5000);
+    heartbeat.unref?.();
+    try {
+        const child = spawn(resolveClaudePath(), attachArgs(task.native.shortId), {
+            env,
+            cwd: task.cwd,
+            stdio: 'inherit',
+        });
+        const status = await new Promise((resolve, reject) => {
+            child.once('error', reject);
+            child.once('exit', (code, signal) => resolve(signal ? 1 : code ?? 1));
+        });
+        if (status !== 0) fail('MSC_ATTACH_FAILED');
+    } finally {
+        clearInterval(heartbeat);
+        try { fs.unlinkSync(paths.presenceFile); } catch { /* already gone */ }
+    }
 }
 
 function usage() {
@@ -267,7 +287,7 @@ sends a model request; use a fake provider unless a real run was approved.
 `);
 }
 
-function main() {
+async function main() {
     const [command, ...rest] = process.argv.slice(2);
     const { options, positional } = parseArgs(rest);
     const stateHome = resolveStateHome();
@@ -283,9 +303,7 @@ function main() {
     fail('MSC_COMMAND_INVALID');
 }
 
-try {
-    main();
-} catch (error) {
+main().catch((error) => {
     process.stderr.write(`${error.code || error.message}\n`);
     process.exitCode = 1;
-}
+});

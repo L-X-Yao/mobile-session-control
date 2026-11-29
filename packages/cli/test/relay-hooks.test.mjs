@@ -316,6 +316,42 @@ test('managed API: client token, inbox and control', async (t) => {
     assert.deepEqual(second.body.allowedActions, ['stop', 'handoff']);
 });
 
+test('local presence blocks phone input but keeps Stop available', async (t) => {
+    const { relay, sessionId, clientToken } = await setup(t);
+    relay.setLocalPresence(sessionId, true);
+    const blocked = await json(`${relay.url}/v1/sessions/${sessionId}/messages`, {
+        method: 'POST',
+        headers: {
+            authorization: `Bearer ${clientToken}`,
+            'content-type': 'application/json',
+        },
+        body: JSON.stringify({ content: 'should not send' }),
+    });
+    assert.equal(blocked.status, 403);
+    assert.equal(blocked.body.error, 'control_denied');
+
+    const stop = await json(`${relay.url}/v1/sessions/${sessionId}/commands`, {
+        method: 'POST',
+        headers: {
+            authorization: `Bearer ${clientToken}`,
+            'content-type': 'application/json',
+        },
+        body: JSON.stringify({ type: 'stop' }),
+    });
+    assert.equal(stop.status, 201);
+
+    relay.setLocalPresence(sessionId, false);
+    const sent = await json(`${relay.url}/v1/sessions/${sessionId}/messages`, {
+        method: 'POST',
+        headers: {
+            authorization: `Bearer ${clientToken}`,
+            'content-type': 'application/json',
+        },
+        body: JSON.stringify({ content: 'after local exit' }),
+    });
+    assert.equal(sent.status, 201);
+});
+
 test('client-token mint refuses a standard session', async (t) => {
     const relay = await createRelay({ port: 0 });
     t.after(() => relay.close());
