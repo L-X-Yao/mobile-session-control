@@ -286,6 +286,12 @@ private fun SessionsScreen(state: UiState, model: MscViewModel) {
             ProviderPicker(state, model)
             Spacer(Modifier.height(12.dp))
             LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                items(state.inbox, key = { it.itemId }) { item ->
+                    InboxCard(item) {
+                        state.sessions.firstOrNull { it.sessionId == item.relaySessionId }
+                            ?.let(model::openSession)
+                    }
+                }
                 items(state.sessions, key = { it.sessionId }) { session ->
                     SessionCard(session, state, model)
                 }
@@ -332,6 +338,25 @@ private fun ProviderPicker(state: UiState, model: MscViewModel) {
             enabled = !state.busy && state.selectedProviderId != null,
         ) {
             Text("新建")
+        }
+    }
+}
+
+@Composable
+private fun InboxCard(item: InboxItem, onClick: () -> Unit) {
+    Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.secondaryContainer)) {
+        Row(
+            modifier = Modifier.padding(14.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text("需要我：${item.taskName}", fontWeight = FontWeight.SemiBold)
+                Text(
+                    item.risk?.let { "${item.kind} · $it" } ?: item.kind,
+                    style = MaterialTheme.typography.bodySmall,
+                )
+            }
+            Button(onClick = onClick) { Text("查看") }
         }
     }
 }

@@ -37,6 +37,17 @@ data class SessionInfo(
 
 data class IssuedToken(val token: String, val ttlMs: Long)
 
+data class InboxItem(
+    val itemId: String,
+    val kind: String,
+    val relaySessionId: String,
+    val requestId: String?,
+    val status: String,
+    val taskName: String,
+    val risk: String?,
+    val allowedActions: List<String>,
+)
+
 data class ProviderCatalog(val providers: List<Provider>, val tokenTtlMs: Long)
 
 data class MscEvent(
@@ -114,6 +125,27 @@ internal class MscClient : TokenRenewalClient {
                 controlOwner = item.optJSONObject("control")?.optString("owner")?.ifEmpty { null },
                 localPresent = item.optJSONObject("control")?.optBoolean("localPresent", false) ?: false,
                 updatedAt = item.optString("updatedAt").ifEmpty { null },
+            )
+        }
+    }
+
+    fun inbox(baseUrl: String, token: String): List<InboxItem> {
+        val response = request(baseUrl, "/v1/inbox", token, "GET", null)
+        val array = response.optJSONArray("items") ?: JSONArray()
+        return (0 until array.length()).map { index ->
+            val item = array.getJSONObject(index)
+            val task = item.optJSONObject("task")
+            InboxItem(
+                itemId = item.optString("itemId"),
+                kind = item.optString("kind"),
+                relaySessionId = item.optString("relaySessionId"),
+                requestId = item.optString("requestId").ifEmpty { null },
+                status = item.optString("status"),
+                taskName = task?.optString("name").orEmpty().ifEmpty { "task" },
+                risk = item.optJSONObject("payload")?.optString("risk")?.ifEmpty { null },
+                allowedActions = item.optJSONArray("allowedActions")?.let { actions ->
+                    (0 until actions.length()).map { action -> actions.optString(action) }
+                } ?: emptyList(),
             )
         }
     }

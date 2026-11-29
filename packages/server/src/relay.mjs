@@ -658,27 +658,44 @@ export async function createRelay({
             && parts[0] === 'v1' && parts[1] === 'device' && parts[2] === 'revoke') {
             const entry = tokenEntry(bearerToken(req));
             if (!sendAuthError(res, entry, ['pair'])) return;
-            // Refuse to clear a live session: its worker and manager cleanup
-            // would outlive the revocation. Close sessions first.
-            if ([...sessions.values()].some((session) => !session.closedAt)) {
+            // A standard live session still blocks revocation; managed tasks
+            // keep running locally and only lose phone access.
+            const active = [...sessions.values()].filter((session) => !session.closedAt);
+            if (active.some((session) => session.kind !== 'managed')) {
                 sendJson(res, 409, { error: 'sessions_active' });
                 return;
             }
-            // Revoke every device/session token and retained closed history.
-            // The manager token is internal and stays valid so the daemon can
-            // keep running without a restart. Keep a snapshot so a failed
-            // snapshot write cannot leave memory revoked while disk keeps the
-            // old tokens (a restart would silently undo the revocation).
+            // Keep a full snapshot so a failed snapshot write cannot leave
+            // memory revoked while disk keeps the old tokens.
             const previous = {
-                sessions: new Map(sessions),
+                sessions: new Map([...sessions.entries()].map(([id, session]) => [id, {
+                    ...session,
+                    seenPermissions: new Set(session.seenPermissions),
+                    eventsById: new Map(session.eventsById),
+                }])),
                 tokens: new Map(tokens),
                 rateBuckets: new Map(rateBuckets),
+                pushEndpoints: new Set(pushEndpoints),
+                hooks: hookStore.serialize(),
                 pair,
                 pairIssuedAt,
                 code,
                 pairingConsumed,
             };
-            sessions.clear();
+            if (active.length === 0) {
+                sessions.clear();
+            } else {
+                for (const session of active) {
+                    hookStore.revokePending(session.id);
+                    session.pendingPermission = null;
+                    session.pendingKind = null;
+                    session.localPresent = false;
+                    session.controlOwner = 'none';
+                    session.controlRevision += 1;
+                    session.clientToken = '';
+                    session.mintedClientTokens = [];
+                }
+            }
             tokens.clear();
             rateBuckets.clear();
             pushEndpoints.clear();
@@ -697,6 +714,9 @@ export async function createRelay({
                 for (const [id, session] of previous.sessions) sessions.set(id, session);
                 for (const [token, entry] of previous.tokens) tokens.set(token, entry);
                 for (const [key, entry] of previous.rateBuckets) rateBuckets.set(key, entry);
+                pushEndpoints.clear();
+                for (const endpoint of previous.pushEndpoints) pushEndpoints.add(endpoint);
+                hookStore.load(previous.hooks);
                 pair = previous.pair;
                 pairIssuedAt = previous.pairIssuedAt;
                 code = previous.code;

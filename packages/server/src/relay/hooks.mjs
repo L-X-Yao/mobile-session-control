@@ -350,9 +350,7 @@ export class HookStore {
         return this.publicRequest(request);
     }
 
-    revokeSession(sessionId) {
-        const task = this.tasksBySession.get(sessionId);
-        if (task) task.revoked = true;
+    revokePending(sessionId) {
         for (const request of this.requests.values()) {
             if (request.sessionId !== sessionId || request.status !== 'pending') continue;
             request.status = 'revoked';
@@ -360,6 +358,12 @@ export class HookStore {
             request.reason = 'revoked';
             this.record(request, 'revoked', 'system');
         }
+    }
+
+    revokeSession(sessionId) {
+        const task = this.tasksBySession.get(sessionId);
+        if (task) task.revoked = true;
+        this.revokePending(sessionId);
     }
 
     listForSession(sessionId) {

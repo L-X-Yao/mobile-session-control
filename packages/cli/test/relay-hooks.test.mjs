@@ -316,6 +316,54 @@ test('managed API: client token, inbox and control', async (t) => {
     assert.deepEqual(second.body.allowedActions, ['stop', 'handoff']);
 });
 
+test('device revocation keeps the managed task and its hook alive', async (t) => {
+    const { relay, cwd, sessionId, clientToken, hookToken } = await setup(t);
+    const before = await json(`${relay.url}/v1/hooks/requests`, {
+        method: 'POST',
+        headers: {
+            authorization: `Bearer ${hookToken}`,
+            'content-type': 'application/json',
+        },
+        body: JSON.stringify(hookBody(sessionId, {
+            action: { file_path: path.join(cwd, 'a.txt') },
+            nonce: 'v'.repeat(16),
+        })),
+    });
+    assert.equal(before.status, 201);
+    const revoke = await json(`${relay.url}/v1/device/revoke`, {
+        method: 'POST',
+        headers: { authorization: `Bearer ${relay.pairToken}` },
+    });
+    assert.equal(revoke.status, 200);
+    assert.equal(relay.sessions.get(sessionId).kind, 'managed');
+    assert.equal(relay.sessions.get(sessionId).pendingPermission, null);
+
+    const oldClient = await json(`${relay.url}/v1/sessions/${sessionId}/events?after=0`, {
+        headers: { authorization: `Bearer ${clientToken}` },
+    });
+    assert.equal(oldClient.status, 401);
+
+    const minted = await json(`${relay.url}/v1/sessions/${sessionId}/client-token`, {
+        method: 'POST',
+        headers: { authorization: `Bearer ${relay.pairToken}` },
+    });
+    assert.equal(minted.status, 200);
+
+    const after = await json(`${relay.url}/v1/hooks/requests`, {
+        method: 'POST',
+        headers: {
+            authorization: `Bearer ${hookToken}`,
+            'content-type': 'application/json',
+        },
+        body: JSON.stringify(hookBody(sessionId, {
+            action: { file_path: path.join(cwd, 'b.txt') },
+            toolUseId: 'toolu_2',
+            nonce: 'w'.repeat(16),
+        })),
+    });
+    assert.equal(after.status, 201);
+});
+
 test('local presence blocks phone input but keeps Stop available', async (t) => {
     const { relay, sessionId, clientToken } = await setup(t);
     relay.setLocalPresence(sessionId, true);

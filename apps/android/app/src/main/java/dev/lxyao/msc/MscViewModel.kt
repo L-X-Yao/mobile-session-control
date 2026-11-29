@@ -25,6 +25,7 @@ data class UiState(
     val providers: List<Provider> = emptyList(),
     val selectedProviderId: String? = null,
     val sessions: List<SessionInfo> = emptyList(),
+    val inbox: List<InboxItem> = emptyList(),
     val active: SessionInfo? = null,
     val events: List<MscEvent> = emptyList(),
     val questionSelections: Map<String, Set<String>> = emptyMap(),
@@ -103,6 +104,7 @@ class MscViewModel(application: Application) : AndroidViewModel(application) {
                     ?: throw IllegalStateException("token 失效，请重新配对")
                 val catalog = client.providers(base, token)
                 val sessions = client.sessions(base, token)
+                val inbox = client.inbox(base, token)
                 _state.update {
                     it.copy(
                         busy = false,
@@ -112,6 +114,7 @@ class MscViewModel(application: Application) : AndroidViewModel(application) {
                             catalog.providers,
                         ),
                         sessions = sessions,
+                        inbox = inbox,
                         status = "已配对 · ${sessions.size} 个会话",
                     )
                 }
