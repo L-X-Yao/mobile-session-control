@@ -188,7 +188,7 @@ function commandStart(stateHome, options) {
             fail('MSC_RESUME_CHECK_FAILED');
         }
         if (agents.some((agent) => agent.kind === 'background'
-            && agent.sessionId === options.resume && agent.status === 'busy')) {
+            && agent.sessionId === options.resume)) {
             fail('MSC_RESUME_SESSION_RUNNING');
         }
     }

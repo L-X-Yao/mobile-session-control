@@ -112,7 +112,7 @@ const SAFE_OPTIONS = {
     ls: /^-[alhrtS1]+$/,
     cat: /^-[nbsAvET]+$/,
     wc: /^-[lwc]+$/,
-    grep: /^-[nivclwEFrR]+$/,
+    grep: /^-[nivclwEF]+$/,
     rg: /^-[nivclwFS]+$/,
 };
 const SAFE_GIT_OPTIONS = new Set([

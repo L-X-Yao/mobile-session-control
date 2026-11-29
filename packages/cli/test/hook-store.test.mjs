@@ -258,6 +258,8 @@ test('Bash medium is deny-by-default and task-scoped', () => {
         'git show v1.0:../../etc/passwd',
         'git log HEAD:../../../etc/passwd',
         'git show ../outside.txt',
+        'grep -R outside-secret .',
+        'grep -r outside-secret .',
     ];
     for (const command of high) {
         assert.equal(classifyRisk({ tool: 'Bash', action: { command }, cwd }), 'high', command);
@@ -304,6 +306,9 @@ test('a symlink inside the task path cannot escape the path check', (t) => {
     }), 'high');
     assert.equal(classifyRisk({
         tool: 'Bash', action: { command: `cat ${path.join(cwd, 'link', 'secret')}` }, cwd,
+    }), 'high');
+    assert.equal(classifyRisk({
+        tool: 'Bash', action: { command: `grep -R secret ${cwd}` }, cwd,
     }), 'high');
     assert.equal(classifyRisk({
         tool: 'Read', action: { file_path: path.join(cwd, 'inside') }, cwd,

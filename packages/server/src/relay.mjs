@@ -1343,15 +1343,6 @@ export async function createRelay({
                     return;
                 }
                 body = parsed.flat;
-                if (body.type === 'handoff' && !Number.isSafeInteger(body.expectedRevision)) {
-                    sendJson(res, 400, { error: 'invalid_control_revision' });
-                    return;
-                }
-                if (body.expectedRevision !== undefined
-                    && body.expectedRevision !== session.controlRevision) {
-                    sendJson(res, 409, { error: 'control_revision_stale' });
-                    return;
-                }
             }
             let commandHash = null;
             if (body.commandId !== undefined) {
@@ -1369,6 +1360,17 @@ export async function createRelay({
                     } else {
                         sendJson(res, 409, { error: 'command_id_conflict' });
                     }
+                    return;
+                }
+            }
+            if (session.kind === 'managed') {
+                if (body.type === 'handoff' && !Number.isSafeInteger(body.expectedRevision)) {
+                    sendJson(res, 400, { error: 'invalid_control_revision' });
+                    return;
+                }
+                if (body.expectedRevision !== undefined
+                    && body.expectedRevision !== session.controlRevision) {
+                    sendJson(res, 409, { error: 'control_revision_stale' });
                     return;
                 }
             }
@@ -1545,16 +1547,6 @@ export async function createRelay({
                 }
                 body = parsed.flat;
             }
-            if (session.kind === 'managed' && session.localPresent) {
-                sendJson(res, 403, { error: 'control_denied' });
-                return;
-            }
-            if (session.kind === 'managed'
-                && (!Number.isSafeInteger(body.expectedRevision)
-                    || body.expectedRevision !== session.controlRevision)) {
-                sendJson(res, 409, { error: 'control_revision_stale' });
-                return;
-            }
             let messageHash = null;
             if (body.commandId !== undefined) {
                 if (!isText(body.commandId, 128)) {
@@ -1573,6 +1565,16 @@ export async function createRelay({
                     }
                     return;
                 }
+            }
+            if (session.kind === 'managed' && session.localPresent) {
+                sendJson(res, 403, { error: 'control_denied' });
+                return;
+            }
+            if (session.kind === 'managed'
+                && (!Number.isSafeInteger(body.expectedRevision)
+                    || body.expectedRevision !== session.controlRevision)) {
+                sendJson(res, 409, { error: 'control_revision_stale' });
+                return;
             }
             if (typeof body.content !== 'string' || body.content.length === 0
                 || body.content.length > 10000) {

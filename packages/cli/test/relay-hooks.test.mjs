@@ -923,18 +923,29 @@ test('handoff moves a pending request to the computer', async (t) => {
         })),
     });
     assert.equal(created.status, 201);
+    const handoffCommand = envelope(
+        sessionId, 'handoff', { requestId: created.body.requestId },
+        { expectedRevision: 1 },
+    );
     const handoff = await json(`${relay.url}/v1/sessions/${sessionId}/commands`, {
         method: 'POST',
         headers: {
             authorization: `Bearer ${clientToken}`,
             'content-type': 'application/json',
         },
-        body: JSON.stringify(envelope(
-            sessionId, 'handoff', { requestId: created.body.requestId },
-            { expectedRevision: 1 },
-        )),
+        body: JSON.stringify(handoffCommand),
     });
     assert.equal(handoff.status, 202);
+    const handoffRetry = await json(`${relay.url}/v1/sessions/${sessionId}/commands`, {
+        method: 'POST',
+        headers: {
+            authorization: `Bearer ${clientToken}`,
+            'content-type': 'application/json',
+        },
+        body: JSON.stringify(handoffCommand),
+    });
+    assert.equal(handoffRetry.status, 200);
+    assert.equal(handoffRetry.body.duplicate, true);
     const phone = await json(`${relay.url}/v1/sessions/${sessionId}/commands`, {
         method: 'POST',
         headers: {
