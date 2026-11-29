@@ -303,6 +303,19 @@ test('revocation invalidates pending requests and the hook token', (t) => {
     assert.throws(() => store.authenticate(TOKEN), /hook_unauthorized/);
 });
 
+test('a rotated hook token replaces the old token', () => {
+    const cwd = '/tmp/msc-rotate';
+    const store = new HookStore();
+    store.registerTask({ sessionId: SESSION, taskId: TASK, hookToken: TOKEN, cwd });
+    assert.equal(store.authenticate(TOKEN).sessionId, SESSION);
+    store.unregisterTask(SESSION);
+    assert.throws(() => store.authenticate(TOKEN), /hook_unauthorized/);
+    const next = 'b'.repeat(64);
+    store.registerTask({ sessionId: SESSION, taskId: TASK, hookToken: next, cwd });
+    assert.throws(() => store.authenticate(TOKEN), /hook_unauthorized/);
+    assert.equal(store.authenticate(next).sessionId, SESSION);
+});
+
 test('hook state serializes without the raw token and restores pending requests', (t) => {
     const { store, cwd } = makeStore(t);
     const request = create(store, { cwd });

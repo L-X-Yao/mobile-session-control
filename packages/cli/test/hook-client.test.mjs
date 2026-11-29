@@ -184,6 +184,27 @@ test('question answers return updatedInput for AskUserQuestion', async (t) => {
     assert.equal(result.hookSpecificOutput.updatedInput.questions[0].question, 'Pick one');
 });
 
+test('a network drop during polling fails closed', async (t) => {
+    const { root } = makeRoot(t);
+    let calls = 0;
+    await assert.rejects(() => runHook({
+        taskRoot: root,
+        stdinText: INPUT,
+        fetchImpl: async (url, options) => {
+            calls += 1;
+            if (options.method === 'POST') {
+                return response(201, { requestId: 'dec_abcdef0123456789', actionFingerprint: 'sha256:abc' });
+            }
+            throw new Error('network down');
+        },
+        randomBytes: () => Buffer.from('a'.repeat(16)),
+        now: () => 0,
+        timeoutMs: 1000,
+        pollMs: 0,
+    }), /MSC_HOOK_RELAY_UNAVAILABLE/);
+    assert.equal(calls, 2);
+});
+
 test('runHookMain writes one hook JSON object and returns zero', async (t) => {
     const { root } = makeRoot(t);
     let out = '';

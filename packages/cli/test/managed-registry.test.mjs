@@ -68,6 +68,10 @@ test('registry binds a managed task and reconciles native state', async (t) => {
     result = await registry.scan();
     assert.equal(result[0].task.state, 'completed');
 
+    agents = [{ ...agents[0], status: 'busy' }];
+    result = await registry.scan();
+    assert.equal(result[0].task.state, 'running');
+
     agents = [];
     nowMs += 31_000;
     result = await registry.scan();
@@ -76,6 +80,56 @@ test('registry binds a managed task and reconciles native state', async (t) => {
 
     const sessions = [...relay.sessions.values()];
     assert.equal(sessions.length, 1);
+});
+
+test('two managed tasks can share one profile config dir', async (t) => {
+    const relay = await createRelay({ port: 0 });
+    t.after(() => relay.close());
+    const stateHome = fs.mkdtempSync(path.join(os.tmpdir(), 'msc-two-state-'));
+    const cwdA = fs.mkdtempSync(path.join(os.tmpdir(), 'msc-two-a-'));
+    const cwdB = fs.mkdtempSync(path.join(os.tmpdir(), 'msc-two-b-'));
+    t.after(() => {
+        for (const dir of [stateHome, cwdA, cwdB]) fs.rmSync(dir, { recursive: true, force: true });
+    });
+    const profileConfigPath = path.join(stateHome, 'profiles.json');
+    fs.writeFileSync(profileConfigPath, '{}\n', { mode: 0o600 });
+    createTaskRoot({
+        stateHome,
+        taskId: `tsk_${'3'.repeat(32)}`,
+        name: 'msc-two-a',
+        cwd: cwdA,
+        profileId: 'deepseek',
+        model: 'deepseek-flash[1m]',
+        profileConfigPath,
+    });
+    createTaskRoot({
+        stateHome,
+        taskId: `tsk_${'4'.repeat(32)}`,
+        name: 'msc-two-b',
+        cwd: cwdB,
+        profileId: 'deepseek',
+        model: 'deepseek-flash[1m]',
+        profileConfigPath,
+    });
+    const agents = [
+        { id: '11111111', sessionId: 'native-a', name: 'msc-two-a', kind: 'background', status: 'busy', pid: 1 },
+        { id: '22222222', sessionId: 'native-b', name: 'msc-two-b', kind: 'background', status: 'busy', pid: 2 },
+    ];
+    const registry = new ManagedRegistry({
+        stateHome,
+        relayUrl: relay.url,
+        managerToken: relay.managerToken,
+        claudePath: process.execPath,
+        envForTask: () => ({}),
+        registerManagedTask: (binding) => relay.registerManagedTask(binding),
+        listAgents: () => agents,
+        scanMs: 1000,
+    });
+    const result = await registry.scan();
+    assert.equal(result.length, 2);
+    assert.equal(new Set(result.map((item) => item.task.taskId)).size, 2);
+    assert.equal(new Set(result.map((item) => item.task.relay.sessionId)).size, 2);
+    assert.equal(relay.sessions.size, 2);
 });
 
 test('registry does not stop a starting task during the grace window', async (t) => {

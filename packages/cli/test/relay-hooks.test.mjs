@@ -399,6 +399,20 @@ test('pending hook state survives a relay restart', async (t) => {
     assert.equal(consumed.body.decision, 'allow_once');
 });
 
+test('a failed native turn is reflected in the managed state', async (t) => {
+    const { relay, sessionId, clientToken } = await setup(t);
+    relay.appendManagedEvent(sessionId, {
+        type: 'turn-end',
+        status: 'failed',
+        eventId: 'evt-failed-1',
+    });
+    const detail = await json(`${relay.url}/v1/sessions/${sessionId}`, {
+        headers: { authorization: `Bearer ${clientToken}` },
+    });
+    assert.equal(detail.status, 200);
+    assert.equal(detail.body.state, 'failed');
+});
+
 test('managed API: client token, inbox and control', async (t) => {
     const { relay, cwd, sessionId, hookToken } = await setup(t);
     const created = await json(`${relay.url}/v1/hooks/requests`, {
@@ -642,6 +656,104 @@ test('local presence blocks phone input but keeps Stop available', async (t) => 
         }),
     });
     assert.equal(sent.status, 201);
+});
+
+test('an expired decision is visible in the inbox', async (t) => {
+    const relay = await createRelay({ port: 0, hookTtlMs: 100 });
+    t.after(() => relay.close());
+    const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'msc-hook-expiry-'));
+    t.after(() => fs.rmSync(cwd, { recursive: true, force: true }));
+    const created = await json(`${relay.url}/v1/sessions`, {
+        method: 'POST',
+        headers: {
+            authorization: `Bearer ${relay.managerToken}`,
+            'content-type': 'application/json',
+        },
+        body: JSON.stringify({
+            provider: {
+                id: 'native-test',
+                model: 'test-model',
+                effort: 'low',
+                transport: 'anthropic-compatible-sse',
+            },
+        }),
+    });
+    const { sessionId } = created.body;
+    const hookToken = '9'.repeat(64);
+    relay.registerManagedTask({
+        sessionId,
+        taskId: 'tsk_9999999999999999',
+        hookToken,
+        cwd,
+    });
+    const request = await json(`${relay.url}/v1/hooks/requests`, {
+        method: 'POST',
+        headers: {
+            authorization: `Bearer ${hookToken}`,
+            'content-type': 'application/json',
+        },
+        body: JSON.stringify(hookBody(sessionId, {
+            action: { file_path: path.join(cwd, 'a.txt') },
+            nonce: 'x'.repeat(16),
+        })),
+    });
+    assert.equal(request.status, 201);
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    const expired = await json(
+        `${relay.url}/v1/hooks/requests/${request.body.requestId}?nonce=${'x'.repeat(16)}`,
+        { headers: { authorization: `Bearer ${hookToken}` } },
+    );
+    assert.equal(expired.status, 200);
+    assert.equal(expired.body.status, 'expired');
+    const inbox = await json(`${relay.url}/v1/inbox`, {
+        headers: { authorization: `Bearer ${relay.pairToken}` },
+    });
+    const item = inbox.body.items.find((entry) => entry.requestId === request.body.requestId);
+    assert.equal(item.status, 'expired');
+});
+
+test('minted client tokens expire with the pair token window', async (t) => {
+    const relay = await createRelay({ port: 0, tokenTtlMs: 500 });
+    t.after(() => relay.close());
+    const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'msc-token-ttl-'));
+    t.after(() => fs.rmSync(cwd, { recursive: true, force: true }));
+    const created = await json(`${relay.url}/v1/sessions`, {
+        method: 'POST',
+        headers: {
+            authorization: `Bearer ${relay.managerToken}`,
+            'content-type': 'application/json',
+        },
+        body: JSON.stringify({
+            provider: {
+                id: 'native-test',
+                model: 'test-model',
+                effort: 'low',
+                transport: 'anthropic-compatible-sse',
+            },
+        }),
+    });
+    relay.registerManagedTask({
+        sessionId: created.body.sessionId,
+        taskId: 'tsk_8888888888888888',
+        hookToken: '8'.repeat(64),
+        cwd,
+    });
+    const minted = await json(`${relay.url}/v1/sessions/${created.body.sessionId}/client-token`, {
+        method: 'POST',
+        headers: { authorization: `Bearer ${relay.pairToken}` },
+    });
+    assert.equal(minted.status, 200);
+    assert.ok(minted.body.expiresAt);
+    const detail = await json(`${relay.url}/v1/sessions/${created.body.sessionId}`, {
+        headers: { authorization: `Bearer ${minted.body.clientToken}` },
+    });
+    assert.equal(detail.status, 200);
+    await new Promise((resolve) => setTimeout(resolve, 600));
+    const expired = await json(`${relay.url}/v1/sessions/${created.body.sessionId}`, {
+        headers: { authorization: `Bearer ${minted.body.clientToken}` },
+    });
+    assert.equal(expired.status, 401);
+    assert.equal(expired.body.error, 'token_expired');
 });
 
 test('client-token mint refuses a standard session', async (t) => {

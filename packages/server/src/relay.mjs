@@ -300,6 +300,7 @@ export async function createRelay({
     stateKeyFile = null,
     onPairingChanged = null,
     tokenTtlMs = 0,
+    hookTtlMs = 15 * 60 * 1000,
     rateLimit = 0,
     rateLimitWindowMs = 1000,
 } = {}) {
@@ -317,6 +318,7 @@ export async function createRelay({
         throw new Error('INVALID_ON_PAIRING_CHANGED');
     }
     if (!Number.isInteger(tokenTtlMs) || tokenTtlMs < 0) throw new Error('INVALID_TOKEN_TTL');
+    if (!Number.isInteger(hookTtlMs) || hookTtlMs <= 0) throw new Error('INVALID_HOOK_TTL');
     if (!Number.isInteger(rateLimit) || rateLimit < 0) throw new Error('INVALID_RATE_LIMIT');
     if (!Number.isInteger(rateLimitWindowMs) || rateLimitWindowMs < 1) {
         throw new Error('INVALID_RATE_LIMIT_WINDOW');
@@ -360,7 +362,7 @@ export async function createRelay({
     normalizeProviderCatalog(providerSource());
     const sessions = new Map();
     const tokens = new Map();
-    const hookStore = new HookStore();
+    const hookStore = new HookStore({ ttlMs: hookTtlMs });
     if (state?.hooks) hookStore.load(state.hooks);
     const rateBuckets = new Map();
     let pairingConsumed = Boolean(state?.pairingConsumed);
@@ -1571,6 +1573,31 @@ export async function createRelay({
                     },
                     allowedActions: pending.allowedActions || [],
                     dedupeKey: `request:${pending.requestId}`,
+                });
+            }
+            for (const statusEvent of session.events) {
+                if (statusEvent.type !== 'request-status'
+                    || (statusEvent.status !== 'expired' && statusEvent.status !== 'revoked')) {
+                    continue;
+                }
+                if (pending && pending.requestId === statusEvent.requestId) continue;
+                const kind = statusEvent.kind === 'question' ? 'question' : 'approval';
+                items.push({
+                    itemId: `inb_${statusEvent.requestId}_${statusEvent.status}`,
+                    kind,
+                    relaySessionId: session.id,
+                    taskId: session.taskId,
+                    requestId: statusEvent.requestId,
+                    turnId: null,
+                    eventId: `evt-${statusEvent.seq}`,
+                    status: statusEvent.status,
+                    blockedAt: null,
+                    createdAt: statusEvent.at,
+                    expiresAt: null,
+                    task: managedTaskInfo(session),
+                    payload: { summary: statusEvent.status, risk: null, tool: null },
+                    allowedActions: [],
+                    dedupeKey: `request:${statusEvent.requestId}:${statusEvent.status}`,
                 });
             }
             const lastTurn = [...session.events].reverse().find((event) => event.type === 'turn-end');
