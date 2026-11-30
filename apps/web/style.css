@@ -224,6 +224,25 @@ main { flex: 1; min-height: 0; display: flex; flex-direction: column; }
 
 .approval-flags { color: #d8b46a; font-size: 11px; min-height: 1em; margin: 6px 0; }
 
+.approval-action { margin: 8px 0; border-top: 1px solid #3a3020; padding-top: 8px; }
+
+.approval-action summary { color: #d8b46a; cursor: pointer; font-size: 12px; }
+
+.approval-action-label { color: #d8b46a; font-size: 11px; margin: 8px 0 4px; }
+
+.approval-action-value {
+    margin: 0;
+    padding: 8px;
+    max-height: 240px;
+    overflow: auto;
+    white-space: pre-wrap;
+    word-break: break-word;
+    border-radius: 8px;
+    background: #15120d;
+    color: #f2dfb8;
+    font: 12px/1.4 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+
 .approval-actions { display: flex; gap: 8px; }
 
 .question {

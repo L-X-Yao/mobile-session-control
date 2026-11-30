@@ -61,6 +61,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -964,6 +965,52 @@ private fun Bubble(text: String, user: Boolean) {
     }
 }
 
+private const val MAX_ACTION_DETAIL = 12000
+
+private fun approvalActionSections(action: JSONObject?): List<Pair<String, String>> {
+    if (action == null) return emptyList()
+    val sections = mutableListOf<Pair<String, String>>()
+    var total = 0
+    var omitted = false
+    fun add(label: String, value: String?) {
+        if (value.isNullOrEmpty()) return
+        val text = if (value.length > MAX_ACTION_DETAIL) {
+            value.take(MAX_ACTION_DETAIL) + "\n…[已截断]"
+        } else {
+            value
+        }
+        if (sections.size >= 20 || total + text.length > 60000) {
+            omitted = true
+            return
+        }
+        if (sections.none { it.first == label && it.second == text }) {
+            sections += label to text
+            total += text.length
+        }
+    }
+    add("命令", action.optString("command"))
+    add("说明", action.optString("description"))
+    for (key in listOf("file_path", "path", "notebook_path")) {
+        add("路径", action.optString(key))
+    }
+    add("内容", action.optString("content"))
+    add("旧内容", action.optString("old_string"))
+    add("新内容", action.optString("new_string"))
+    add("新源", action.optString("new_source"))
+    val edits = action.optJSONArray("edits")
+    if (edits != null) {
+        for (index in 0 until edits.length()) {
+            val edit = edits.optJSONObject(index) ?: continue
+            add("编辑 ${index + 1} 旧内容", edit.optString("old_string"))
+            add("编辑 ${index + 1} 新内容", edit.optString("new_string"))
+        }
+    }
+    if (omitted) {
+        sections += "提示" to "其余动作内容未显示（已达展示上限）"
+    }
+    return sections
+}
+
 @Composable
 private fun ApprovalCard(event: MscEvent, state: UiState, model: MscViewModel) {
     val decided = event.requestId?.let { it in state.decidedRequests } == true
@@ -995,6 +1042,28 @@ private fun ApprovalCard(event: MscEvent, state: UiState, model: MscViewModel) {
             event.detail?.let {
                 Spacer(Modifier.height(8.dp))
                 Text(it, style = MaterialTheme.typography.bodySmall)
+            }
+            val actionSections = approvalActionSections(event.action)
+            if (actionSections.isNotEmpty()) {
+                Spacer(Modifier.height(8.dp))
+                Text(
+                    if (actionSections.any { it.first == "提示" }) {
+                        "完整动作（已截断）"
+                    } else {
+                        "完整动作"
+                    },
+                    fontWeight = FontWeight.SemiBold,
+                    style = MaterialTheme.typography.bodySmall,
+                )
+                for ((label, value) in actionSections) {
+                    Spacer(Modifier.height(6.dp))
+                    Text(label, style = MaterialTheme.typography.labelSmall)
+                    Text(
+                        value,
+                        fontFamily = FontFamily.Monospace,
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                }
             }
             Spacer(Modifier.height(10.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {

@@ -519,6 +519,59 @@ test('web client treats an evicted session as gone on approval', async (t) => {
     }
 });
 
+test('web client renders the full Edit action details', async (t) => {
+    const { elements } = await bootSyntheticClient({
+        events: [
+            { seq: 1, type: 'assistant-turn-start' },
+            {
+                seq: 2,
+                type: 'permission-request',
+                requestId: 'perm_edit',
+                tool: 'Edit',
+                detail: 'Edit a.txt',
+                action: {
+                    file_path: '/tmp/private/a.txt',
+                    old_string: 'old-line',
+                    new_string: 'new-line',
+                },
+            },
+        ],
+        ready: (els) => els.get('chat').querySelector('.approval-action') !== null,
+    });
+    t.after(() => { try { elements.get('back').dispatch('click'); } catch { /* best effort */ } });
+    const text = allText(elements.get('chat'));
+    assert.match(text, /完整动作/);
+    assert.match(text, /\/tmp\/private\/a\.txt/);
+    assert.match(text, /old-line/);
+    assert.match(text, /new-line/);
+});
+
+test('web client marks truncated action details instead of hiding them silently', async (t) => {
+    const edits = Array.from({ length: 30 }, (_, index) => ({
+        old_string: `old-${index}`,
+        new_string: `new-${index}`,
+    }));
+    const { elements } = await bootSyntheticClient({
+        events: [
+            { seq: 1, type: 'assistant-turn-start' },
+            {
+                seq: 2,
+                type: 'permission-request',
+                requestId: 'perm_many',
+                tool: 'Edit',
+                detail: 'Edit many',
+                action: { file_path: '/tmp/private/many.txt', edits },
+            },
+        ],
+        ready: (els) => els.get('chat').querySelector('.approval-action') !== null,
+    });
+    t.after(() => { try { elements.get('back').dispatch('click'); } catch { /* best effort */ } });
+    const text = allText(elements.get('chat'));
+    assert.match(text, /完整动作（已截断）/);
+    assert.match(text, /其余动作内容未显示（已达展示上限）/);
+    assert.equal(text.includes('new-29'), false);
+});
+
 test('notifies a hidden page when an approval arrives', async (t) => {
     const { elements, document, notifications } = await bootSyntheticClient({
         events: [
