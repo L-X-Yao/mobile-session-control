@@ -238,6 +238,9 @@ export function loadServiceConfig(configPath) {
     const pushPerTaskIntervalMs = integerOption(
         parsed.pushPerTaskIntervalMs, 'PUSH_PER_TASK_INTERVAL_MS', 0, 86_400_000,
     ) ?? 60_000;
+    const pushEndpointTtlMs = integerOption(
+        parsed.pushEndpointTtlMs, 'PUSH_ENDPOINT_TTL_MS', 0, 31_536_000_000,
+    ) ?? 2_592_000_000;
     const quietHours = pushQuietHours(parsed.pushQuietHours);
     const pricing = priceTable(parsed.pricing);
     const stateFile = optionalAbsolute(parsed.stateFile, 'STATE_FILE');
@@ -273,6 +276,7 @@ export function loadServiceConfig(configPath) {
         eventLogMaxBytes,
         eventLogKeep,
         pushPerTaskIntervalMs,
+        pushEndpointTtlMs,
         pushQuietHours: quietHours,
         pricing,
     };
@@ -420,6 +424,7 @@ export async function runService(config) {
             onGroupParentPending: (info) => managedRegistryRef?.wakeParent(info),
             pushQuietHours: config.pushQuietHours,
             pushPerTaskIntervalMs: config.pushPerTaskIntervalMs,
+            pushEndpointTtlMs: config.pushEndpointTtlMs,
             pricing: config.pricing,
             tokenTtlMs: config.tokenTtlMs,
             rateLimit: config.rateLimit,

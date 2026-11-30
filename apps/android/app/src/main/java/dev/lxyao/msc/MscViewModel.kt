@@ -249,6 +249,13 @@ class MscViewModel(application: Application) : AndroidViewModel(application) {
         removed.forEach(::unregisterTombstone)
     }
 
+    private suspend fun registerPushForCurrent(serverId: String) {
+        val endpoint = store.pushEndpoint ?: return
+        val current = store.server(serverId) ?: return
+        val token = tokens(current).deviceToken() ?: return
+        runCatching { client.registerPush(current.baseUrl, token, endpoint) }
+    }
+
     private fun unregisterTombstone(server: ServerConfig) {
         val endpoint = store.pushEndpoint ?: run {
             store.purgeRemovedServer(server.id)
@@ -266,6 +273,12 @@ class MscViewModel(application: Application) : AndroidViewModel(application) {
             try {
                 if (!store.isRemoved(server.id)) return@launch
                 client.unregisterPush(server.baseUrl, token, endpoint)
+                if (!store.isRemoved(server.id)) {
+                    // The same URL was re-added while the delete was in flight;
+                    // restore the new registration instead of leaving it dead.
+                    registerPushForCurrent(server.id)
+                    return@launch
+                }
                 store.purgeRemovedServer(server.id)
             } catch (_: MscHttpException) {
                 // Authentication/expiry failures mean the relay did not delete

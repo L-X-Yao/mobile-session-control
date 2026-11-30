@@ -350,6 +350,7 @@ test('service config rejects unsafe or incomplete files', async (t) => {
     assert.equal(loaded.port, 0);
     assert.equal(loaded.pollMs, 250);
     assert.equal(loaded.pushPerTaskIntervalMs, 60_000);
+    assert.equal(loaded.pushEndpointTtlMs, 2_592_000_000);
     assert.equal(loaded.pushQuietHours, null);
     const quiet = loadServiceConfig(writeConfig(dir, {
         ...base, pushQuietHours: { startHour: 22, endHour: 7 },
