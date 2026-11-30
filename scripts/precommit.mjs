@@ -99,8 +99,17 @@ if (hits.length > 0) {
     fail(`staged secret/path scan found ${hits.length} hit(s)`);
 }
 
+// Git exports GIT_DIR/GIT_WORK_TREE to hooks. Tests that create temporary
+// repositories must not inherit them, or `git init` inside a temp directory
+// would operate on this worktree's index instead. Scrub them for the suite.
+const suiteEnv = { ...process.env };
+for (const key of ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_OBJECT_DIRECTORY',
+    'GIT_COMMON_DIR', 'GIT_NAMESPACE', 'GIT_PREFIX']) {
+    delete suiteEnv[key];
+}
 const verify = spawnSync(process.execPath, [path.join(ROOT, 'scripts/verify.mjs')], {
     cwd: ROOT,
+    env: suiteEnv,
     stdio: 'inherit',
 });
 if (verify.status !== 0) fail('offline suite failed');

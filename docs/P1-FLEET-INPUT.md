@@ -51,6 +51,20 @@ execution plan; it does not change the frozen P1 task-group contract.
 - The Android app adds a History screen with search and a read-only detail
   view; each item shows token totals and an estimated cost when configured.
 
+### E6 PWA fallback
+
+- The web client shows an inbox section above the session list, fed by
+  `GET /v1/inbox`: pending approvals/questions, completion/failure events and
+  group summaries, with risk, child name and trigger labels.
+- Opening an inbox card for a managed session mints a client token with the
+  device token when the browser has none. Managed commands and messages use
+  the versioned envelope (`commandId`, `type`, `relaySessionId`, `payload`,
+  `expectedRevision`); standard sessions keep their flat body.
+- Approval and question cards remain actionable in the chat; after a decision
+  the inbox refreshes. The DOM harness covers inbox rendering, group labels,
+  managed token minting and envelope commands; a real phone PWA remains
+  `NO_DATA`.
+
 ### E7 notification budget (relay/service)
 
 | Config | Behavior |
@@ -71,7 +85,6 @@ no new timer template is added in this batch.
 - E1 multi-server switching and per-machine grouping.
 - E4 start a task from the phone (whitelist-only projects, fixed manual mode,
   default off).
-- E6 PWA inbox/approval fallback.
 
 Real provider, real phone, ADB, Tailscale, deployment, 24-hour behavior and
 release remain `NO_DATA` and user-gated.

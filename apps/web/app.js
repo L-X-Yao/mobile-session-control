@@ -33,6 +33,7 @@ const pairError = document.getElementById('pair-error');
 const createForm = document.getElementById('create-form');
 const providerSelect = document.getElementById('provider');
 const sessionList = document.getElementById('session-list');
+const inboxList = document.getElementById('inbox-list');
 
 let deviceToken = storageGet(DEVICE_KEY);
 let sessions = storageJson(SESSIONS_KEY, {});
@@ -40,6 +41,7 @@ let providers = [];
 let active = null;
 let pairing = false;
 let openAttempts = 0;
+let sessionCatalog = [];
 
 function storageGet(key) {
     try { return localStorage.getItem(key); } catch { return null; }
@@ -377,6 +379,41 @@ function shortId(id) {
     return typeof id === 'string' && id.length > 12 ? id.slice(0, 12) : id;
 }
 
+function newCommandId() {
+    if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+        return crypto.randomUUID();
+    }
+    return `cmd_${Date.now().toString(36)}_${Math.random().toString(36).slice(2)}`;
+}
+
+// Managed sessions require the versioned envelope; standard sessions keep the
+// flat body they have always used.
+function commandBody(session, type, payload) {
+    if (session.kind === 'managed') {
+        return {
+            commandId: newCommandId(),
+            type,
+            relaySessionId: session.sessionId,
+            payload,
+            expectedRevision: session.controlRevision,
+        };
+    }
+    return { type, ...payload };
+}
+
+function messageBody(session, content) {
+    if (session.kind === 'managed') {
+        return {
+            commandId: newCommandId(),
+            type: 'message',
+            relaySessionId: session.sessionId,
+            payload: { content },
+            expectedRevision: session.controlRevision,
+        };
+    }
+    return { content };
+}
+
 // A sibling writes its rotated token just after the relay revokes ours, so a
 // 401 can arrive before the replacement is visible in shared storage. Re-read
 // storage briefly before treating this tab as logged out.
@@ -526,9 +563,11 @@ async function loadSessions() {
         const data = await request('/v1/sessions');
         const list = Array.isArray(data.sessions) ? data.sessions : [];
         rememberTokenTtl(data.tokenTtlMs);
+        sessionCatalog = list;
         renderSessions(list);
         show('sessions');
         setStatus(`已配对 · ${list.length} 个会话`);
+        void loadInbox();
     } catch (error) {
         if (error.status === 401 || error.status === 403) {
             // Give a sibling tab a final moment to publish its rotated device
@@ -616,12 +655,90 @@ function renderSessions(list) {
         meta.textContent = `${shortId(session.sessionId)} · ${state} · ${session.eventCount || 0} events`;
         const open = document.createElement('button');
         open.type = 'button';
-        open.textContent = sessions[session.sessionId]?.clientToken ? '打开' : '缺少 client token';
-        open.disabled = !sessions[session.sessionId]?.clientToken;
+        const hasToken = Boolean(sessions[session.sessionId]?.clientToken);
+        const canMint = session.kind === 'managed';
+        open.textContent = hasToken ? '打开' : (canMint ? '领取 token 并打开' : '缺少 client token');
+        open.disabled = !hasToken && !canMint;
         open.addEventListener('click', () => { void openSession(session); });
         item.append(title, meta, open);
         sessionList.appendChild(item);
     }
+}
+
+function inboxKindLabel(kind) {
+    return {
+        approval: '审批',
+        question: '回答',
+        completion: '完成',
+        failure: '失败',
+        summary: '组摘要',
+    }[kind] || kind;
+}
+
+function groupTriggerLabel(trigger) {
+    return {
+        parent_timeout: '父会话超时',
+        parent_unavailable: '父会话不可用',
+        parent_escalated: '父会话转交',
+        high_risk: '高风险',
+        group_burst: '组请求过载',
+        parent_denied_three_times: '父会话连续拒绝',
+    }[trigger] || '组待决';
+}
+
+function renderInbox(items) {
+    inboxList.replaceChildren();
+    for (const item of items) {
+        const card = document.createElement('article');
+        card.className = 'inbox-item';
+        const title = document.createElement('div');
+        title.className = 'inbox-title';
+        title.textContent = `需要我：${item.task?.name || '任务'}`;
+        const meta = document.createElement('div');
+        meta.className = 'inbox-meta';
+        const parts = [inboxKindLabel(item.kind)];
+        const risk = item.payload?.risk;
+        if (risk) parts.push(`风险 ${risk}`);
+        if (item.groupId) {
+            parts.push(`组 · ${item.childName || item.task?.name || '子任务'}`);
+            parts.push(groupTriggerLabel(item.trigger));
+        }
+        if (item.status && item.status !== 'event') parts.push(item.status);
+        meta.textContent = parts.join(' · ');
+        const summary = document.createElement('div');
+        summary.className = 'inbox-summary';
+        summary.textContent = item.payload?.summary || '';
+        const open = document.createElement('button');
+        open.type = 'button';
+        open.textContent = '查看';
+        open.addEventListener('click', () => { void openInboxItem(item); });
+        card.append(title, meta, summary, open);
+        inboxList.appendChild(card);
+    }
+}
+
+async function loadInbox() {
+    if (!deviceToken) return;
+    try {
+        const data = await request('/v1/inbox');
+        const items = Array.isArray(data.items) ? data.items : [];
+        rememberTokenTtl(data.tokenTtlMs);
+        renderInbox(items);
+    } catch {
+        // The session list already surfaces connection/token errors; an inbox
+        // refresh failure must not overwrite that status.
+    }
+}
+
+async function openInboxItem(item) {
+    const session = sessionCatalog.find((entry) => entry.sessionId === item.relaySessionId)
+        || {
+            sessionId: item.relaySessionId,
+            kind: 'managed',
+            provider: { id: item.task?.profile || 'unknown' },
+            closed: false,
+        };
+    await openSession(session);
 }
 
 async function createSession() {
@@ -675,10 +792,36 @@ async function createSession() {
 }
 
 async function openSession(session) {
-    const local = sessions[session.sessionId];
+    let local = sessions[session.sessionId];
     if (!local?.clientToken) {
-        setStatus('缺少该会话的 client token');
-        return;
+        // A managed task created by the CLI has no browser token yet; the
+        // device token may mint one. Standard sessions still need the client
+        // that created them.
+        if (session.kind !== 'managed') {
+            setStatus('缺少该会话的 client token');
+            return;
+        }
+        try {
+            const issued = await request(`/v1/sessions/${session.sessionId}/client-token`, {
+                token: deviceToken,
+                method: 'POST',
+            });
+            if (typeof issued.clientToken !== 'string' || issued.clientToken.length === 0) {
+                throw new Error('invalid_client_token');
+            }
+            rememberTokenTtl(issued.tokenTtlMs);
+            sessions[session.sessionId] = {
+                clientToken: issued.clientToken,
+                clientTokenEpoch: nextTokenEpoch(),
+                provider: session.provider,
+                createdAt: session.createdAt || new Date().toISOString(),
+            };
+            saveSessions();
+            local = sessions[session.sessionId];
+        } catch (error) {
+            setStatus(`缺少该会话的 client token（${error.message}）`);
+            return;
+        }
     }
     const attempt = ++openAttempts;
     let metadata = null;
@@ -702,6 +845,8 @@ async function openSession(session) {
         // context and a still-pending approval card without pulling an
         // unbounded event list.
         lastSeq: 0,
+        kind: metadata?.kind || session.kind || 'standard',
+        controlRevision: metadata?.control?.revision ?? session.controlRevision ?? 1,
         closed: Boolean(metadata?.closed ?? session.closed),
         pendingPermission: metadata?.pendingPermission || null,
         pendingKind: metadata?.pendingKind || null,
@@ -929,6 +1074,7 @@ function applyEvent(session, event) {
             });
         }
         renderQuestion(session, event, interactive);
+        void loadInbox();
         return;
     }
     if (event.type === 'permission-request') {
@@ -947,6 +1093,7 @@ function applyEvent(session, event) {
             notifyApproval(event);
         }
         renderApproval(session, event, interactive);
+        void loadInbox();
         return;
     }
     if (event.type === 'turn-end') {
@@ -1113,7 +1260,7 @@ async function submitAnswer(session, requestId, groups, controls) {
         await request(`/v1/sessions/${session.sessionId}/commands`, {
             token: session.clientToken,
             method: 'POST',
-            body: { type: 'question-answer', requestId, answers },
+            body: commandBody(session, 'question-answer', { requestId, answers }),
         });
         session.pendingPermission = null;
         session.pendingRequestId = null;
@@ -1121,6 +1268,7 @@ async function submitAnswer(session, requestId, groups, controls) {
         session.answered.add(requestId);
         setApprovalBadge(false);
         setStatus('已提交回答');
+        void loadInbox();
     } catch (error) {
         if (error.status === 404) {
             session.closed = true;
@@ -1159,7 +1307,7 @@ async function decide(session, requestId, decision, actions) {
         await request(`/v1/sessions/${session.sessionId}/commands`, {
             token: session.clientToken,
             method: 'POST',
-            body: { type: 'permission-decision', requestId, decision },
+            body: commandBody(session, 'permission-decision', { requestId, decision }),
         });
         session.pendingPermission = null;
         session.pendingRequestId = null;
@@ -1167,6 +1315,7 @@ async function decide(session, requestId, decision, actions) {
         session.answered.add(requestId);
         setApprovalBadge(false);
         setStatus(decision === 'allow' ? '已允许，等待执行' : '已拒绝');
+        void loadInbox();
     } catch (error) {
         if (error.status === 404) {
             session.closed = true;
@@ -1199,7 +1348,7 @@ async function stopTurn() {
         await request(`/v1/sessions/${session.sessionId}/commands`, {
             token: session.clientToken,
             method: 'POST',
-            body: { type: 'stop' },
+            body: commandBody(session, 'stop', {}),
         });
     } catch (error) {
         if (active !== session) return;
@@ -1275,7 +1424,7 @@ async function sendMessage() {
         await request(`/v1/sessions/${session.sessionId}/messages`, {
             token: session.clientToken,
             method: 'POST',
-            body: { content },
+            body: messageBody(session, content),
         });
     } catch (error) {
         if (active !== session) return;
