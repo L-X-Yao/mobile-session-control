@@ -141,6 +141,53 @@ const MAX_HISTORY_QUERY_SESSIONS = 1000;
 const MAX_HISTORY_SCAN_RECORDS = 2000;
 const MAX_HISTORY_DETAIL_RECORDS = 200;
 const MAX_HISTORY_TEXT_CHARS = 2000;
+const START_PROJECT_ID_RE = /^[a-z0-9][a-z0-9_-]{1,63}$/;
+const MAX_START_PROJECTS = 32;
+const MAX_START_GOAL_CHARS = 2000;
+
+function normalizeTaskStart(taskStart) {
+    if (taskStart === null || taskStart === undefined) {
+        return { enabled: false, projects: [], start: null };
+    }
+    if (typeof taskStart !== 'object' || Array.isArray(taskStart)
+        || typeof taskStart.enabled !== 'boolean'
+        || !Array.isArray(taskStart.projects)
+        || taskStart.projects.length > MAX_START_PROJECTS) {
+        throw new Error('INVALID_TASK_START');
+    }
+    const projects = [];
+    const ids = new Set();
+    for (const project of taskStart.projects) {
+        if (!project || typeof project !== 'object' || Array.isArray(project)
+            || typeof project.id !== 'string' || !START_PROJECT_ID_RE.test(project.id)
+            || typeof project.label !== 'string' || project.label.length === 0
+            || project.label.length > 64 || ids.has(project.id)) {
+            throw new Error('INVALID_TASK_START');
+        }
+        ids.add(project.id);
+        projects.push({ id: project.id, label: project.label });
+    }
+    if (taskStart.enabled && typeof taskStart.start !== 'function') {
+        throw new Error('INVALID_TASK_START');
+    }
+    return {
+        enabled: taskStart.enabled,
+        projects,
+        start: typeof taskStart.start === 'function' ? taskStart.start : null,
+    };
+}
+
+function validStartGoal(value) {
+    if (typeof value !== 'string') return null;
+    const goal = value.trim();
+    if (goal.length === 0 || goal.length > MAX_START_GOAL_CHARS) return null;
+    if (goal.startsWith('-')) return null;
+    for (const ch of goal) {
+        if (ch === '\n' || ch === '\t') continue;
+        if (ch.codePointAt(0) < 0x20 || ch.codePointAt(0) === 0x7f) return null;
+    }
+    return goal;
+}
 const USAGE_FIELDS = [
     'inputTokens', 'outputTokens', 'cacheReadInputTokens', 'cacheCreationInputTokens',
 ];
@@ -445,6 +492,7 @@ export async function createRelay({
     pushQuietHours = null,
     pushPerTaskIntervalMs = 0,
     pushEndpointTtlMs = 30 * 24 * 60 * 60 * 1000,
+    taskStart = null,
     pricing = null,
     rateLimit = 0,
     rateLimitWindowMs = 1000,
@@ -497,6 +545,7 @@ export async function createRelay({
         || pushEndpointTtlMs > 365 * 24 * 60 * 60 * 1000) {
         throw new Error('INVALID_PUSH_ENDPOINT_TTL');
     }
+    const startConfig = normalizeTaskStart(taskStart);
     const priceTable = normalizePricing(pricing);
     if (!Number.isInteger(rateLimit) || rateLimit < 0) throw new Error('INVALID_RATE_LIMIT');
     if (!Number.isInteger(rateLimitWindowMs) || rateLimitWindowMs < 1) {
@@ -1150,6 +1199,65 @@ export async function createRelay({
                 unpricedModels: unpriced,
                 tokenTtlMs,
             });
+            return;
+        }
+
+        if (parts.length === 3 && parts[0] === 'v1' && parts[1] === 'start'
+            && parts[2] === 'projects' && req.method === 'GET') {
+            if (!sendAuthError(res, tokenEntry(bearerToken(req)), ['pair'])) return;
+            sendJson(res, 200, {
+                enabled: startConfig.enabled,
+                projects: startConfig.projects,
+                tokenTtlMs,
+            });
+            return;
+        }
+
+        if (parts.length === 2 && parts[0] === 'v1' && parts[1] === 'start'
+            && req.method === 'POST') {
+            const entry = tokenEntry(bearerToken(req));
+            if (!sendAuthError(res, entry, ['pair'])) return;
+            if (!startConfig.enabled || !startConfig.start) {
+                sendJson(res, 403, { error: 'start_disabled' });
+                return;
+            }
+            const body = await readBodyOrRespond(req, res);
+            if (!body) return;
+            const keys = Object.keys(body);
+            if (keys.some((key) => key !== 'projectId' && key !== 'goal')) {
+                // In particular, cwd, permission mode and CLI arguments are
+                // never accepted from the phone.
+                sendJson(res, 400, { error: 'invalid_start_request' });
+                return;
+            }
+            const project = startConfig.projects.find((item) => item.id === body.projectId);
+            if (!project) {
+                sendJson(res, 400, { error: 'unknown_project' });
+                return;
+            }
+            const goal = validStartGoal(body.goal);
+            if (goal === null) {
+                sendJson(res, 400, { error: 'invalid_start_goal' });
+                return;
+            }
+            try {
+                const started = await startConfig.start({
+                    projectId: project.id,
+                    goal,
+                });
+                sendJson(res, 201, {
+                    taskId: started?.taskId ?? null,
+                    name: started?.name ?? null,
+                    projectId: project.id,
+                    state: started?.state ?? 'starting',
+                });
+            } catch (error) {
+                const code = error?.code || 'start_failed';
+                const status = code === 'START_PROJECT_UNKNOWN' ? 400
+                    : code === 'START_CWD_CHANGED' ? 409
+                        : code.startsWith('START_') ? 400 : 500;
+                sendJson(res, status, { error: status === 500 ? 'start_failed' : code });
+            }
             return;
         }
 
