@@ -98,7 +98,7 @@ function makeDocument() {
         'pair-view', 'sessions-view', 'chat-view', 'status', 'chat', 'input',
         'composer', 'send', 'back', 'stop', 'close', 'refresh', 'revoke', 'pair-form',
         'pair-code', 'pair-button', 'pair-error', 'create-form', 'provider',
-        'session-list',
+        'session-list', 'inbox-list',
     ];
     const elements = new Map();
     for (const id of ids) {
@@ -842,6 +842,267 @@ test('web client resumes polling when a sibling publishes a replacement after th
     assert.equal(elements.get('chat-view').hidden, false);
     assert.notEqual(elements.get('status').textContent, 'token 无效');
     assert.ok(localStorageData.get('msc.deviceToken'));
+});
+
+test('web inbox renders a group card and opens the managed origin', async (t) => {
+    const document = makeDocument();
+    const elements = document.elements;
+    const localStorageData = new Map([['msc.deviceToken', 'pair-token']]);
+    const calls = [];
+    const fetchImpl = async (url, options = {}) => {
+        const path = new URL(url).pathname;
+        calls.push(`${options.method || 'GET'} ${path}`);
+        if (path === '/v1/providers') {
+            return jsonResponse({ providers: [FAKE_PROVIDER], tokenTtlMs: 0 });
+        }
+        if (path === '/v1/sessions') {
+            return jsonResponse({
+                sessions: [{
+                    sessionId: 'sess_managed',
+                    kind: 'managed',
+                    provider: { id: 'fake' },
+                    state: 'waiting_approval',
+                    eventCount: 0,
+                    closed: false,
+                }],
+                tokenTtlMs: 0,
+            });
+        }
+        if (path === '/v1/inbox') {
+            return jsonResponse({
+                items: [{
+                    itemId: 'inb_1',
+                    kind: 'approval',
+                    relaySessionId: 'sess_managed',
+                    status: 'pending',
+                    task: { name: 'web-managed' },
+                    payload: { summary: 'Bash echo', risk: 'medium' },
+                    groupId: 'grp_1',
+                    childName: 'child-task',
+                    trigger: 'parent_timeout',
+                }],
+                tokenTtlMs: 0,
+            });
+        }
+        if (path === '/v1/sessions/sess_managed/client-token') {
+            return jsonResponse({ clientToken: 'client-token', tokenTtlMs: 0 });
+        }
+        if (path === '/v1/sessions/sess_managed') {
+            return jsonResponse({
+                sessionId: 'sess_managed',
+                kind: 'managed',
+                closed: false,
+                pendingPermission: 'req_1',
+                pendingKind: 'permission',
+                provider: { id: 'fake' },
+                control: { revision: 3 },
+            });
+        }
+        if (path === '/v1/sessions/sess_managed/events') {
+            return jsonResponse({ closed: false, events: [] });
+        }
+        if (path === '/v1/sessions/sess_managed/messages') {
+            return jsonResponse({ closed: false, messages: [] });
+        }
+        throw new Error(`unexpected ${path}`);
+    };
+    const context = vm.createContext({
+        document,
+        location: { origin: 'http://127.0.0.1:1', pathname: '/', hash: '' },
+        history: { replaceState() {} },
+        localStorage: {
+            getItem: (key) => (localStorageData.has(key) ? localStorageData.get(key) : null),
+            setItem: (key, value) => localStorageData.set(key, String(value)),
+        },
+        fetch: fetchImpl,
+        AbortSignal,
+        URLSearchParams,
+        URL,
+        console,
+        setTimeout,
+        clearTimeout,
+        Number,
+        String,
+        Math,
+        JSON,
+    });
+    vm.runInContext(fs.readFileSync(APP, 'utf8'), context, { filename: APP });
+    const inbox = elements.get('inbox-list');
+    await waitFor(() => inbox.querySelector('button') !== null);
+    const text = allText(inbox);
+    assert.match(text, /需要我：web-managed/);
+    assert.match(text, /组 · child-task/);
+    assert.match(text, /父会话超时/);
+    inbox.querySelector('button').dispatch('click');
+    await waitFor(() => elements.get('chat-view').hidden === false);
+    assert.ok(calls.includes('POST /v1/sessions/sess_managed/client-token'));
+    context.stopPolling();
+});
+
+test('history replay coalesces inbox refreshes', async () => {
+    const document = makeDocument();
+    let inboxCalls = 0;
+    const fetchImpl = async (url) => {
+        const path = new URL(url).pathname;
+        if (path === '/v1/providers') return jsonResponse({ providers: [], tokenTtlMs: 0 });
+        if (path === '/v1/sessions') return jsonResponse({ sessions: [], tokenTtlMs: 0 });
+        if (path === '/v1/inbox') {
+            inboxCalls += 1;
+            return jsonResponse({ items: [], tokenTtlMs: 0 });
+        }
+        throw new Error(`unexpected ${path}`);
+    };
+    const context = vm.createContext({
+        document,
+        location: { origin: 'http://127.0.0.1:1', pathname: '/', hash: '' },
+        history: { replaceState() {} },
+        localStorage: { getItem: () => 'pair-token', setItem() {} },
+        fetch: fetchImpl,
+        AbortSignal,
+        URLSearchParams,
+        URL,
+        console,
+        setTimeout,
+        clearTimeout,
+        Number,
+        String,
+        Math,
+        JSON,
+    });
+    vm.runInContext(fs.readFileSync(APP, 'utf8'), context, { filename: APP });
+    await waitFor(() => inboxCalls >= 1);
+    const before = inboxCalls;
+    const session = {
+        lastSeq: 0,
+        turnActive: true,
+        waiting: false,
+        pendingPermission: null,
+        pendingRequestId: null,
+        pendingKind: null,
+        assistantNode: null,
+        answered: new Set(),
+    };
+    for (let index = 1; index <= 200; index += 1) {
+        context.applyEvent(session, {
+            seq: index, type: 'turn-end', status: 'completed',
+        });
+    }
+    await new Promise((resolve) => setTimeout(resolve, 350));
+    assert.equal(inboxCalls - before, 1);
+});
+
+test('managed command envelopes refresh control revisions and omit it from Stop', async () => {
+    const document = makeDocument();
+    const context = vm.createContext({
+        document,
+        location: { origin: 'http://127.0.0.1:1', pathname: '/', hash: '' },
+        history: { replaceState() {} },
+        localStorage: { getItem: () => null, setItem() {} },
+        fetch: async () => { throw new Error('unexpected fetch'); },
+        AbortSignal,
+        URLSearchParams,
+        URL,
+        console,
+        setTimeout,
+        clearTimeout,
+        Number,
+        String,
+        Math,
+        JSON,
+    });
+    vm.runInContext(fs.readFileSync(APP, 'utf8'), context, { filename: APP });
+    const session = {
+        sessionId: 'sess_managed',
+        kind: 'managed',
+        clientToken: 'client-token',
+        controlRevision: 1,
+    };
+    context.applyEvent(session, { seq: 1, type: 'control-changed', revision: 4 });
+    assert.equal(session.controlRevision, 4);
+    const decision = context.commandBody(session, 'permission-decision', {
+        requestId: 'req_1',
+        decision: 'allow',
+        nonce: 'nonce-1',
+        actionFingerprint: 'fp-1',
+    });
+    assert.equal(decision.expectedRevision, 4);
+    assert.equal(decision.payload.nonce, 'nonce-1');
+    assert.equal(decision.payload.actionFingerprint, 'fp-1');
+    const stop = context.commandBody(session, 'stop', {}, { expectedRevision: false });
+    assert.equal(Object.hasOwn(stop, 'expectedRevision'), false);
+});
+
+test('web fallback mints a managed task token and sends envelopes', async (t) => {
+    const relay = await createRelay({ port: 0, providers: [FAKE_PROVIDER] });
+    const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'msc-web-managed-'));
+    t.after(async () => {
+        await relay.close();
+        fs.rmSync(cwd, { recursive: true, force: true });
+    });
+    const paired = await fetch(`${relay.url}/v1/pair`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ code: relay.pairingCode }),
+    }).then((response) => response.json());
+    const created = await fetch(`${relay.url}/v1/sessions`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: `Bearer ${paired.token}` },
+        body: JSON.stringify({
+            provider: {
+                id: FAKE_PROVIDER.id, model: FAKE_PROVIDER.model,
+                effort: FAKE_PROVIDER.effort, transport: FAKE_PROVIDER.transport,
+            },
+        }),
+    }).then((response) => response.json());
+    relay.registerManagedTask({
+        sessionId: created.sessionId,
+        taskId: `tsk_${'7'.repeat(32)}`,
+        hookToken: 'a'.repeat(64),
+        cwd,
+        name: 'web-managed',
+    });
+
+    const document = makeDocument();
+    const localStorageData = new Map([['msc.deviceToken', paired.token]]);
+    const context = vm.createContext({
+        document,
+        location: { origin: relay.url, pathname: '/', hash: '' },
+        history: { replaceState() {} },
+        localStorage: {
+            getItem: (key) => (localStorageData.has(key) ? localStorageData.get(key) : null),
+            setItem: (key, value) => localStorageData.set(key, String(value)),
+        },
+        fetch,
+        AbortSignal,
+        URLSearchParams,
+        console,
+        setTimeout,
+        clearTimeout,
+        Number,
+        String,
+        Math,
+        JSON,
+    });
+    vm.runInContext(fs.readFileSync(APP, 'utf8'), context, { filename: APP });
+    const elements = document.elements;
+    await waitFor(() => elements.get('session-list').querySelector('button') !== null);
+    const openButton = elements.get('session-list').querySelector('button');
+    assert.equal(openButton.disabled, false);
+    openButton.dispatch('click');
+    await waitFor(() => elements.get('chat-view').hidden === false);
+
+    const input = elements.get('input');
+    input.value = 'managed hello';
+    elements.get('composer').dispatch('submit');
+    await waitFor(() => relay.sessions.get(created.sessionId).messages.length === 1);
+    const session = relay.sessions.get(created.sessionId);
+    assert.equal(session.kind, 'managed');
+    assert.equal(session.messages[0].content, 'managed hello');
+    assert.equal(session.commands.at(-1).type, 'message');
+    const stored = JSON.parse(localStorageData.get('msc.sessions') || '{}');
+    assert.ok(stored[created.sessionId]?.clientToken);
+    assert.equal(stored[created.sessionId]?.workerToken, undefined);
+    context.stopPolling();
 });
 
 test('a late device-token replacement is not wiped by the session-list 401 path', async (t) => {
