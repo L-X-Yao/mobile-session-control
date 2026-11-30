@@ -128,6 +128,10 @@ data class InboxItem(
 
 data class ProviderCatalog(val providers: List<Provider>, val tokenTtlMs: Long)
 
+data class StartProject(val id: String, val label: String)
+
+data class StartCatalog(val enabled: Boolean, val projects: List<StartProject>)
+
 data class MscEvent(
     val seq: Long,
     val type: String,
@@ -270,6 +274,29 @@ internal class MscClient : TokenRenewalClient {
                 )
             },
         )
+    }
+
+    fun startProjects(baseUrl: String, token: String): StartCatalog {
+        val response = request(baseUrl, "/v1/start/projects", token, "GET", null)
+        val array = response.optJSONArray("projects") ?: JSONArray()
+        return StartCatalog(
+            enabled = response.optBoolean("enabled", false),
+            projects = (0 until array.length()).map { index ->
+                val item = array.getJSONObject(index)
+                StartProject(item.optString("id"), item.optString("label"))
+            },
+        )
+    }
+
+    fun startTask(baseUrl: String, token: String, projectId: String, goal: String): String {
+        val response = request(
+            baseUrl,
+            "/v1/start",
+            token,
+            "POST",
+            JSONObject().put("projectId", projectId).put("goal", goal),
+        )
+        return response.optString("taskId").ifEmpty { error("invalid_start_response") }
     }
 
     fun inbox(baseUrl: String, token: String): List<InboxItem> {

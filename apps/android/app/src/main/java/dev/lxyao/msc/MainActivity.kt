@@ -112,6 +112,7 @@ class MainActivity : FragmentActivity() {
                             Screen.Chat -> ChatScreen(state, model)
                             Screen.History -> HistoryScreen(state, model)
                             Screen.HistoryDetail -> HistoryDetailScreen(state, model)
+                            Screen.Start -> StartScreen(state, model)
                         }
                     }
                 }
@@ -334,6 +335,7 @@ private fun SessionsScreen(state: UiState, model: MscViewModel) {
                             }
                         }
                     }
+                    TextButton(onClick = model::openStart) { Text("发起") }
                     TextButton(onClick = model::openHistory) { Text("历史") }
                     TextButton(onClick = model::loadSessions) { Text("刷新") }
                 },
@@ -410,6 +412,95 @@ private fun usageLabel(usage: UsageInfo): String {
         usage.cacheReadInputTokens + usage.cacheCreationInputTokens
     val cost = usage.estimatedCostUsd?.let { " · $${"%.4f".format(Locale.US, it)}" } ?: ""
     return "${tokens} tok$cost"
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun StartScreen(state: UiState, model: MscViewModel) {
+    var projectMenu by remember { mutableStateOf(false) }
+    val selected = state.startProjects.firstOrNull { it.id == state.startProjectId }
+    Scaffold(
+        topBar = {
+            TopAppBar(
+                title = { Text("发起任务") },
+                navigationIcon = {
+                    TextButton(onClick = model::backFromStart) { Text("返回") }
+                },
+                colors = TopAppBarDefaults.topAppBarColors(
+                    containerColor = MaterialTheme.colorScheme.surface,
+                ),
+            )
+        },
+    ) { padding ->
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(padding)
+                .padding(16.dp),
+        ) {
+            Text(
+                if (state.startEnabled) {
+                    "仅白名单项目；权限模式固定 manual"
+                } else {
+                    "电脑端未启用手机发起任务"
+                },
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Spacer(Modifier.height(12.dp))
+            Box(modifier = Modifier.fillMaxWidth()) {
+                Button(
+                    onClick = { projectMenu = true },
+                    enabled = state.startEnabled && state.startProjects.isNotEmpty(),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text(
+                        selected?.label ?: "选择项目",
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                DropdownMenu(
+                    expanded = projectMenu,
+                    onDismissRequest = { projectMenu = false },
+                ) {
+                    state.startProjects.forEach { project ->
+                        DropdownMenuItem(
+                            text = { Text(project.label) },
+                            onClick = {
+                                model.setStartProject(project.id)
+                                projectMenu = false
+                            },
+                        )
+                    }
+                }
+            }
+            Spacer(Modifier.height(12.dp))
+            OutlinedTextField(
+                value = state.startGoal,
+                onValueChange = model::setStartGoal,
+                label = { Text("任务目标") },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(160.dp),
+                enabled = state.startEnabled,
+            )
+            Spacer(Modifier.height(12.dp))
+            Button(
+                onClick = model::submitStart,
+                enabled = state.startEnabled && !state.startLoading
+                    && state.startProjectId != null && state.startGoal.isNotBlank(),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Text(if (state.startLoading) "启动中…" else "启动")
+            }
+            state.error?.let {
+                Spacer(Modifier.height(12.dp))
+                Text(it, color = MaterialTheme.colorScheme.error)
+            }
+            Spacer(Modifier.height(8.dp))
+            Text(state.status, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+    }
 }
 
 @OptIn(ExperimentalMaterial3Api::class)

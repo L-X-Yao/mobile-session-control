@@ -54,6 +54,7 @@ inside the config are rejected. Required and optional fields:
 | `pushPerTaskIntervalMs` | no | Minimum interval between approval pushes for one task, 0-86400000 ms, default 60000; suppressed pushes remain in the inbox |
 | `pushQuietHours` | no | Local-time quiet window `{ startHour, endHour }`, both 0-23 and different; pushes are suppressed inside it, cards remain in the inbox |
 | `pushEndpointTtlMs` | no | Push endpoint registration lifetime, 0-31536000000 ms, default 30 days. Expired endpoints are pruned at startup, on registration and before a push, so a device that can no longer authenticate cannot keep an endpoint forever |
+| `startFromPhone` | no | Real mode only: `{ enabled, projects: [{ id, label, cwd, profileId, model? }] }`. Default `enabled:false`; cwd must be an absolute, canonical directory; profileId must exist. The phone selects a project id and sends goal text only |
 | `pricing` | no | Model-to-price table for transcript token estimates: `{ "<model>": { "inputPerMTok", "outputPerMTok", "cacheReadPerMTok", "cacheWritePerMTok" } }`, USD per million tokens. Omit for no cost estimate; unknown models are reported as unpriced |
 
 The state snapshot contains session tokens and message/event content. When
@@ -66,6 +67,34 @@ umask 077
 head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n' > /absolute/private/state.key
 chmod 600 /absolute/private/state.key
 ```
+
+## Start a task from the phone
+
+`startFromPhone` is off unless the operator sets `enabled: true`. The phone can
+list only the configured labels and start one task by `projectId` plus goal
+text; it cannot send a cwd, permission mode or CLI arguments. The service
+revalidates the canonical directory immediately before spawning and fails
+closed if the path changed. The managed task always uses
+`--permission-mode manual`; the profile and model come from the project entry.
+Starts and rejections are written to the host event log when `eventLog` is
+configured.
+
+```json
+"startFromPhone": {
+  "enabled": false,
+  "projects": [{
+    "id": "proj_main",
+    "label": "Main project",
+    "cwd": "/absolute/canonical/project",
+    "profileId": "deepseek",
+    "model": "deepseek-flash[1m]"
+  }]
+}
+```
+
+A task started this way is a normal managed task root; the registry binds it to
+a relay session on the next scan. Real Claude, providers and the phone remain
+`NO_DATA` until separately validated.
 
 ## Token estimates and history
 
@@ -347,6 +376,12 @@ one of:
 | `SERVICE_<FIELD>_INVALID` | Port, host, poll, TTL, rate-limit, closed-session cap or a path field is invalid or relative |
 | `SERVICE_PROVIDER_INVALID` | Fake-mode provider metadata is missing or malformed |
 | `SERVICE_PRICING_INVALID` | `pricing` is not a model-to-price object with non-negative finite numbers |
+| `SERVICE_START_REQUIRES_REAL` / `_NATIVE` | `startFromPhone` was supplied in fake mode or without native `claudePath` |
+| `SERVICE_START_INVALID` / `_ENABLED_INVALID` / `_PROJECTS_INVALID` | `startFromPhone` shape is malformed |
+| `SERVICE_START_PROJECTS_EMPTY` | `enabled:true` with no whitelisted projects |
+| `SERVICE_START_PROJECT_INVALID` | Project id/label is malformed or duplicated |
+| `SERVICE_START_CWD_INVALID` | Project cwd is relative, missing, not a directory or is the filesystem root |
+| `SERVICE_START_PROFILE_INVALID` / `_MODEL_INVALID` | Project profile does not exist or has no usable model |
 | `SERVICE_FAKE_HOST_MISSING` | Fake host script does not exist |
 | `SERVICE_PHASE9_CONFIG_INVALID` | Real mode has no absolute `phase9Config` path |
 | `SERVICE_REAL_STATE_REQUIRED` | Real mode has no `stateFile`; there is no writable root to validate |

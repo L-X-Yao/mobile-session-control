@@ -24,6 +24,9 @@ import {
 import { resolveStateHome } from './managed/task-root.mjs';
 import { ManagedRegistry } from './managed/registry.mjs';
 import { ManagedInputBridge } from './managed/input-bridge.mjs';
+import {
+    START_PROJECT_ID_RE, canonicalStartCwd, createPhoneTaskStarter,
+} from './managed/start-from-phone.mjs';
 
 const FAKE_HOST = fileURLToPath(new URL('./testing/fake-session-host.mjs', import.meta.url));
 const WEB_DIR = fileURLToPath(new URL('../../../apps/web', import.meta.url));
@@ -187,6 +190,62 @@ function priceTable(value) {
     return out;
 }
 
+function startFromPhone(value, native) {
+    if (value === undefined || value === null) return null;
+    if (!native) throw new Error('SERVICE_START_REQUIRES_NATIVE');
+    if (typeof value !== 'object' || Array.isArray(value)) {
+        throw new Error('SERVICE_START_INVALID');
+    }
+    if (value.enabled !== undefined && typeof value.enabled !== 'boolean') {
+        throw new Error('SERVICE_START_ENABLED_INVALID');
+    }
+    const enabled = value.enabled === true;
+    if (!Array.isArray(value.projects) || value.projects.length > 32) {
+        throw new Error('SERVICE_START_PROJECTS_INVALID');
+    }
+    if (enabled && value.projects.length === 0) {
+        throw new Error('SERVICE_START_PROJECTS_EMPTY');
+    }
+    const profiles = new Map(native.profiles.map((profile) => [profile.id, profile]));
+    const ids = new Set();
+    const projects = value.projects.map((project) => {
+        if (!project || typeof project !== 'object' || Array.isArray(project)) {
+            throw new Error('SERVICE_START_PROJECT_INVALID');
+        }
+        if (typeof project.id !== 'string' || !START_PROJECT_ID_RE.test(project.id)
+            || ids.has(project.id)) {
+            throw new Error('SERVICE_START_PROJECT_INVALID');
+        }
+        ids.add(project.id);
+        if (typeof project.label !== 'string' || project.label.length === 0
+            || project.label.length > 64 || /[\u0000-\u001f]/u.test(project.label)) {
+            throw new Error('SERVICE_START_PROJECT_INVALID');
+        }
+        let cwd;
+        try {
+            cwd = canonicalStartCwd(project.cwd);
+        } catch {
+            throw new Error('SERVICE_START_CWD_INVALID');
+        }
+        if (typeof project.profileId !== 'string' || !profiles.has(project.profileId)) {
+            throw new Error('SERVICE_START_PROFILE_INVALID');
+        }
+        const profile = profiles.get(project.profileId);
+        const model = project.model === undefined ? profile.defaultModel : project.model;
+        if (typeof model !== 'string' || model.length === 0 || model.length > 128) {
+            throw new Error('SERVICE_START_MODEL_INVALID');
+        }
+        return {
+            id: project.id,
+            label: project.label,
+            cwd,
+            profileId: project.profileId,
+            model,
+        };
+    });
+    return { enabled, projects };
+}
+
 function pushQuietHours(value) {
     if (value === undefined || value === null) return null;
     if (typeof value !== 'object' || Array.isArray(value)
@@ -282,6 +341,9 @@ export function loadServiceConfig(configPath) {
     };
     if (parsed.mode === 'fake') {
         if (parsed.native !== undefined) throw new Error('SERVICE_NATIVE_REQUIRES_REAL');
+        if (parsed.startFromPhone !== undefined && parsed.startFromPhone !== null) {
+            throw new Error('SERVICE_START_REQUIRES_REAL');
+        }
         const provider = validateProvider(parsed.provider);
         const fakeHost = parsed.fakeHost === undefined
             ? FAKE_HOST : absolutePath(parsed.fakeHost, 'FAKE_HOST');
@@ -294,7 +356,12 @@ export function loadServiceConfig(configPath) {
     // ProtectHome=read-only sandbox.
     if (!stateFile) throw new Error('SERVICE_REAL_STATE_REQUIRED');
     const native = validateNativeConfig(parsed.native);
-    return { ...common, phase9Config, native };
+    if (parsed.startFromPhone !== undefined && parsed.startFromPhone !== null
+        && !native.claudePath) {
+        throw new Error('SERVICE_START_REQUIRES_NATIVE');
+    }
+    const start = startFromPhone(parsed.startFromPhone, native);
+    return { ...common, phase9Config, native, startFromPhone: start };
 }
 
 function writePairingFile(file, relay) {
@@ -411,11 +478,56 @@ export async function runService(config) {
     let managedRegistry = null;
     let managedRegistryRef = null;
     let managedInput = null;
+    let taskStart = null;
+    if (config.startFromPhone) {
+        const stateHome = resolveStateHome();
+        const profiles = new Map(config.native.profiles.map((profile) => [profile.id, profile]));
+        const auditLogger = createEventLogger(config.eventLog, {
+            maxBytes: config.eventLogMaxBytes,
+            keep: config.eventLogKeep,
+        });
+        const onAudit = (record) => {
+            log(`start: ${JSON.stringify(record)}`);
+            if (!auditLogger) return;
+            auditLogger({
+                session: {
+                    sessionId: record.taskId || 'phone-start',
+                    provider: { id: record.profileId || 'unknown' },
+                },
+                event: {
+                    type: record.action,
+                    result: record.result,
+                    projectId: record.projectId,
+                    reason: record.reason || null,
+                    goalLength: record.goalLength ?? null,
+                },
+            });
+        };
+        taskStart = {
+            enabled: config.startFromPhone.enabled,
+            projects: config.startFromPhone.projects.map(({ id, label }) => ({ id, label })),
+            start: createPhoneTaskStarter({
+                stateHome,
+                projects: config.startFromPhone.projects,
+                profileConfigPath: path.join(stateHome, 'service-profiles.json'),
+                claudePath: config.native.claudePath,
+                envForTask: (task) => {
+                    const profile = profiles.get(task.profileId);
+                    if (!profile) throw new Error('MANAGED_PROFILE_NOT_FOUND');
+                    return managedEnvForTask({
+                        profile, task, stateHome, nativeHome: config.native.home,
+                    });
+                },
+                onAudit,
+            }),
+        };
+    }
     try {
         relay = await createRelay({
             port: config.port,
             host: config.host,
             providers,
+            taskStart,
             stateFile: config.stateFile,
             stateKeyFile: config.stateKeyFile,
             onPairingChanged: config.pairingFile

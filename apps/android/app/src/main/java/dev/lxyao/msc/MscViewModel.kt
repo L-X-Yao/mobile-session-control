@@ -12,7 +12,7 @@ import kotlinx.coroutines.launch
 import org.json.JSONArray
 import org.json.JSONObject
 
-enum class Screen { Pair, Sessions, Chat, History, HistoryDetail }
+enum class Screen { Pair, Sessions, Chat, History, HistoryDetail, Start }
 
 data class UiState(
     val screen: Screen = Screen.Pair,
@@ -39,6 +39,11 @@ data class UiState(
     val historyItems: List<HistoryItem> = emptyList(),
     val historyDetail: HistoryDetail? = null,
     val historyLoading: Boolean = false,
+    val startEnabled: Boolean = false,
+    val startProjects: List<StartProject> = emptyList(),
+    val startProjectId: String? = null,
+    val startGoal: String = "",
+    val startLoading: Boolean = false,
 )
 
 class MscViewModel(application: Application) : AndroidViewModel(application) {
@@ -626,6 +631,98 @@ class MscViewModel(application: Application) : AndroidViewModel(application) {
 
     fun backFromHistory() {
         _state.update { it.copy(screen = Screen.Sessions, historyDetail = null) }
+        loadSessions()
+    }
+
+    fun openStart() {
+        val server = _state.value.activeServer ?: return
+        val generation = serverGeneration.current()
+        _state.update {
+            it.copy(
+                screen = Screen.Start,
+                startLoading = true,
+                startProjects = emptyList(),
+                startProjectId = null,
+                startGoal = "",
+                error = null,
+                status = "加载可启动项目",
+            )
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val token = tokens(server).deviceToken()
+                    ?: throw IllegalStateException("token 失效，请重新配对")
+                val catalog = client.startProjects(server.baseUrl, token)
+                updateIfCurrent(serverGeneration, generation) {
+                    it.copy(
+                        startLoading = false,
+                        startEnabled = catalog.enabled,
+                        startProjects = catalog.projects,
+                        startProjectId = catalog.projects.firstOrNull()?.id,
+                        status = if (catalog.enabled) "选择项目并填写目标" else "手机发起任务未启用",
+                    )
+                }
+            } catch (error: Exception) {
+                updateIfCurrent(serverGeneration, generation) {
+                    it.copy(
+                        startLoading = false,
+                        startEnabled = false,
+                        error = error.message,
+                        status = "加载失败",
+                    )
+                }
+            }
+        }
+    }
+
+    fun setStartProject(id: String) = _state.update { it.copy(startProjectId = id) }
+    fun setStartGoal(value: String) = _state.update { it.copy(startGoal = value) }
+
+    fun submitStart() {
+        val current = _state.value
+        val server = current.activeServer ?: return
+        val projectId = current.startProjectId ?: return
+        val goal = current.startGoal.trim()
+        if (!current.startEnabled) {
+            _state.update { it.copy(error = "手机发起任务未启用") }
+            return
+        }
+        if (goal.isEmpty()) {
+            _state.update { it.copy(error = "请输入任务目标") }
+            return
+        }
+        val generation = serverGeneration.current()
+        _state.update { it.copy(startLoading = true, error = null, status = "启动任务中") }
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val token = tokens(server).deviceToken()
+                    ?: throw IllegalStateException("token 失效，请重新配对")
+                val taskId = client.startTask(server.baseUrl, token, projectId, goal)
+                updateIfCurrent(serverGeneration, generation) {
+                    it.copy(
+                        startLoading = false,
+                        startGoal = "",
+                        screen = Screen.Sessions,
+                        status = "任务已启动 · ${taskId.takeLast(8)}",
+                    )
+                }
+                // The registry binds the new task on its next scan.
+                delay(1500)
+                loadSessions()
+            } catch (error: Exception) {
+                updateIfCurrent(serverGeneration, generation) {
+                    it.copy(
+                        startLoading = false,
+                        error = error.message,
+                        status = "启动失败",
+                    )
+                }
+            }
+        }
+    }
+
+    fun backFromStart() {
+        _state.update { it.copy(screen = Screen.Sessions, error = null) }
         loadSessions()
     }
 

@@ -54,6 +54,23 @@ execution plan; it does not change the frozen P1 task-group contract.
   cost. Unknown models are listed in `unpricedModels` and leave the estimate
   `null`; provider balances and quotas remain `NO_DATA`.
 
+### E4 start a task from the phone
+
+- `startFromPhone` in `service.json` is default-off. Each project entry carries
+  an operator id, label, canonical cwd, profile and model; the phone receives
+  labels only.
+- `GET /v1/start/projects` and `POST /v1/start` require the pair token. The start
+  body accepts only `projectId` and goal text; cwd, permission mode and CLI
+  arguments are rejected. Goal text is bounded to 2000 characters, rejects
+  option-like `-` prefixes and control characters.
+- The service revalidates the canonical directory at start time, creates a
+  normal managed task root, and starts Claude with the fixed
+  `--permission-mode manual` path. Starts and rejections are audited to the host
+  event log.
+- Android adds a “发起” screen with the whitelisted project picker, goal field
+  and disabled state when the server has not enabled the feature. A real phone
+  start against real Claude remains `NO_DATA`.
+
 ### E5 history and search
 
 - `GET /v1/history` lists retained sessions by the newest of state-change and
@@ -97,10 +114,7 @@ one new card/push.
 Backup automation stays with the existing operator timer/`backup:state` script;
 no new timer template is added in this batch.
 
-## Not started
+## Remaining
 
-- E4 start a task from the phone (whitelist-only projects, fixed manual mode,
-  default off).
-
-Real provider, real phone, ADB, Tailscale, deployment, 24-hour behavior and
-release remain `NO_DATA` and user-gated.
+E1–E7 are implemented offline. Real provider, real phone, ADB, Tailscale,
+deployment, 24-hour behavior and release remain `NO_DATA` and user-gated.
