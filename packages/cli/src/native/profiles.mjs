@@ -12,6 +12,10 @@ const KEY_ENVS = new Set(['ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_API_KEY']);
 const ID_RE = /^[a-z][a-z0-9-]{1,31}$/;
 // Model IDs may carry a context suffix such as `deepseek-flash[1m]`.
 const MODEL_RE = /^[A-Za-z0-9][A-Za-z0-9._:/\[\]-]{0,127}$/;
+
+export function validModelId(value) {
+    return typeof value === 'string' && MODEL_RE.test(value);
+}
 const MATCH_RE = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,63}$/;
 const MAX_PROFILES = 8;
 const MAX_MATCH_PATTERNS = 20;

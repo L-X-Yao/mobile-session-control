@@ -32,6 +32,7 @@ import {
     attachArgs,
 } from './native-bg.mjs';
 import { writeAuditExport } from './audit-export.mjs';
+import { normalizeTaskRouting, routingEnv } from './routing.mjs';
 
 function fail(code) {
     const error = new Error(code);
@@ -157,6 +158,7 @@ function printTask(task, extra = {}) {
         cwd: task.cwd,
         shortId: task.native?.shortId ?? null,
         relaySessionId: task.relay?.sessionId ?? null,
+        ...(task.routing ? { routing: task.routing } : {}),
         ...extra,
     };
     process.stdout.write(`${JSON.stringify(row)}\n`);
@@ -171,8 +173,13 @@ function commandStart(stateHome, options) {
     if (!isTrustedCwd(stateHome, profile.id, cwd)) {
         fail('MSC_CWD_NOT_TRUSTED');
     }
-    const model = options.model || profile.defaultModel;
-    if (!model) fail('MSC_MODEL_REQUIRED');
+    const routing = normalizeTaskRouting({
+        model: options.model ?? (options.alias === undefined ? profile.defaultModel : undefined),
+        alias: options.alias,
+        subagentModel: options['subagent-model'],
+        contextSuffix: options['context-suffix'],
+    });
+    const model = routing.model;
     const claudePath = resolveClaudePath();
     try {
         assertClaudeCapabilities({ claudePath, env: process.env, cwd });
@@ -212,7 +219,15 @@ function commandStart(stateHome, options) {
         model,
         profileConfigPath: options.profiles,
     });
-    const env = managedEnv({ stateHome, profile, taskRoot: paths });
+    if (routing.alias || routing.subagentModel || routing.contextSuffix) {
+        task.routing = {
+            alias: routing.alias,
+            subagentModel: routing.subagentModel,
+            contextSuffix: routing.contextSuffix,
+        };
+        writeTask(paths.taskFile, task);
+    }
+    const env = routingEnv(routing, managedEnv({ stateHome, profile, taskRoot: paths }));
     try {
         const started = startManagedTask({
             claudePath,
@@ -585,8 +600,9 @@ function commandAudit(stateHome, positional, options) {
 function usage() {
     process.stdout.write(`msc <start|trust|list|inbox|decide|stop|attach|group|audit> [options]
 
-start   --profiles <file> --profile <id> [--model <model>] [--name <name>]
-        [--cwd <path>] [--resume <sessionId>] [--prompt <text>]
+start   --profiles <file> --profile <id> [--model <model>|--alias <alias>]
+        [--subagent-model <model>] [--context-suffix <[suffix]>]
+        [--name <name>] [--cwd <path>] [--resume <sessionId>] [--prompt <text>]
 trust   --profiles <file> --profile <id> [--cwd <path>]
 list    [--json]
 inbox   [--json]
