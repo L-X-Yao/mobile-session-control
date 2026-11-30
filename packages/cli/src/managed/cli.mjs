@@ -31,6 +31,7 @@ import {
     stopManagedTask,
     attachArgs,
 } from './native-bg.mjs';
+import { writeAuditExport } from './audit-export.mjs';
 
 function fail(code) {
     const error = new Error(code);
@@ -570,8 +571,19 @@ async function commandAttach(stateHome, positional) {
     }
 }
 
+function commandAudit(stateHome, positional, options) {
+    if (positional[0] !== 'export') fail('MSC_AUDIT_USAGE');
+    const result = writeAuditExport({
+        stateHome,
+        format: options.format || 'json',
+        out: options.out || null,
+        eventLog: options.events || path.join(stateHome, 'events.jsonl'),
+    });
+    process.stdout.write(`${JSON.stringify(result)}\n`);
+}
+
 function usage() {
-    process.stdout.write(`msc <start|trust|list|inbox|decide|stop|attach|group> [options]
+    process.stdout.write(`msc <start|trust|list|inbox|decide|stop|attach|group|audit> [options]
 
 start   --profiles <file> --profile <id> [--model <model>] [--name <name>]
         [--cwd <path>] [--resume <sessionId>] [--prompt <text>]
@@ -589,6 +601,7 @@ group decide <requestId> allow|deny|escalate|answer [--reason <text>]
              [--answers <json>] [--group <groupId>]
 group stop-child <taskId> [--group <groupId>]
 group pause|resume|close|rotate <groupId>
+audit export [--format json|md] [--out <absolute>] [--events <absolute>]
 
 Managed tasks keep running when the terminal closes. Starting with a prompt
 sends a model request; use a fake provider unless a real run was approved.
@@ -612,6 +625,7 @@ async function main() {
     if (command === 'stop') return commandStop(stateHome, options, positional);
     if (command === 'attach') return commandAttach(stateHome, positional);
     if (command === 'group') return commandGroup(stateHome, positional, options);
+    if (command === 'audit') return commandAudit(stateHome, positional, options);
     fail('MSC_COMMAND_INVALID');
 }
 

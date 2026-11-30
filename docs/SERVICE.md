@@ -121,6 +121,24 @@ in memory: `maxClosedSessions` controls how many closed sessions survive. The
 phone's History screen uses these endpoints; it never exposes worker or client
 tokens.
 
+## Audit export
+
+The computer-side CLI can export managed task, group and host-event audit data
+without contacting the relay or reading provider keys:
+
+```sh
+node packages/cli/src/managed/cli.mjs audit export --format json
+node packages/cli/src/managed/cli.mjs audit export --format md
+```
+
+The default destination is
+`$XDG_STATE_HOME/msc/exports/audit-<timestamp>.json|md`, mode 0600. `--out`
+must stay inside the MSC state directory; a symlink target is rejected.
+`--events` may point at the configured host event log, which must be an
+owner-only regular file. The export omits hook/group/client tokens, redacts
+credential-shaped values and replaces the operator home with `~`. Malformed
+event-log lines are skipped and counted in `stats.skippedEventLines`.
+
 ## Fake mode
 
 Use fake mode for installation and restart checks. It never calls a provider.
