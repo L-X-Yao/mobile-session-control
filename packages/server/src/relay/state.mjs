@@ -148,7 +148,7 @@ function storedUsage(raw) {
 }
 
 function storedUsageByModel(raw) {
-    if (raw === undefined) return {};
+    if (raw === undefined) return Object.create(null);
     if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
         throw new Error('STATE_FILE_INVALID');
     }

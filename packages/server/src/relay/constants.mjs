@@ -27,7 +27,7 @@ export const EFFORTS = new Set(['low', 'medium', 'high']);
 export const TRANSPORTS = new Set(['openai-compatible-sse', 'anthropic-compatible-sse']);
 export const EVENT_TYPES = new Set([
     'assistant-turn-start', 'permission-request', 'question-request',
-    'assistant-message', 'turn-end',
+    'assistant-message', 'assistant-usage', 'turn-end',
 ]);
 export const TURN_STATUSES = new Set(['completed', 'failed', 'cancelled']);
 

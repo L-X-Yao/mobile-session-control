@@ -22,13 +22,16 @@ execution plan; it does not change the frozen P1 task-group contract.
 
 ### E3 transcript token aggregation
 
-- The relay accepts optional `usage` on `assistant-message` and `turn-end`
-  events: `inputTokens`, `outputTokens`, `cacheReadInputTokens`,
-  `cacheCreationInputTokens`, each a non-negative safe integer. Duplicate
-  `eventId` values are not double counted.
-- Managed sessions read `message.usage` from each Claude Code transcript
-  assistant entry; usage from tool-only entries is merged into the next posted
-  event or the turn-end. Per-session and per-model totals survive restart.
+- The relay accepts a dedicated `assistant-usage` event and optional `usage` on
+  `assistant-message`/`turn-end`: `inputTokens`, `outputTokens`,
+  `cacheReadInputTokens`, `cacheCreationInputTokens`, each a non-negative
+  integer up to 1e12. Duplicate `eventId` values are not double counted.
+- Managed sessions read `message.usage` from every Claude Code transcript
+  assistant entry and emit one `assistant-usage` event per API call, carrying
+  that entry's model. Tool-only entries and subagent models are therefore not
+  merged or misattributed. Per-session and per-model totals survive restart;
+  aggregates clamp at `Number.MAX_SAFE_INTEGER` so a long-lived snapshot still
+  hydrates.
 - `pricing` in `service.json` is a model-to-USD-per-million-token table.
   `GET /v1/usage` and each session's `usage` expose totals and an estimated
   cost. Unknown models are listed in `unpricedModels` and leave the estimate
@@ -36,10 +39,12 @@ execution plan; it does not change the frozen P1 task-group contract.
 
 ### E5 history and search
 
-- `GET /v1/history` lists retained sessions newest first with bounded,
-  case-insensitive search over user messages, assistant output, approvals,
-  decisions and turn results. `GET /v1/history/:sessionId` returns at most 200
-  recent messages and relevant events read-only.
+- `GET /v1/history` lists retained sessions by the newest of state-change and
+  event time, with bounded case-insensitive search over user messages,
+  assistant output, approvals, decisions and turn results. Search scans every
+  retained session; `offset`/`nextOffset` page a capped result window.
+  `GET /v1/history/:sessionId` returns at most 200 recent messages and relevant
+  events read-only.
 - Both endpoints require the device pair token or manager token and never
   include worker/client tokens or native session IDs. History covers sessions
   retained in memory; `maxClosedSessions` bounds closed retention.

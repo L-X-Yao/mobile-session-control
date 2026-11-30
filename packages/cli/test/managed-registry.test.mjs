@@ -250,10 +250,15 @@ test('registry forwards transcript token usage without double counting tool-only
     assert.equal(session.usage.calls, 2);
     const messages = session.events.filter((event) => event.type === 'assistant-message');
     assert.equal(messages.length, 1);
-    assert.equal(messages[0].usage.inputTokens, 12);
+    assert.equal(messages[0].usage, undefined);
     assert.equal(messages[0].model, 'deepseek-flash[1m]');
+    const usageEvents = session.events.filter((event) => event.type === 'assistant-usage');
+    assert.equal(usageEvents.length, 2);
+    assert.equal(usageEvents[0].usage.inputTokens, 12);
+    assert.equal(usageEvents[1].usage.inputTokens, 7);
+    assert.equal(usageEvents[1].model, 'deepseek-flash[1m]');
     const turnEnd = session.events.find((event) => event.type === 'turn-end');
-    assert.equal(turnEnd.usage.inputTokens, 7);
+    assert.equal(turnEnd.usage, undefined);
 
     // An oversized usage field must not drop the transcript text or turn-end.
     fs.appendFileSync(transcript, [
@@ -277,4 +282,87 @@ test('registry forwards transcript token usage without double counting tool-only
     const turns = session.events.filter((event) => event.type === 'turn-end');
     assert.ok(turns.length >= 2);
     assert.equal(turns.at(-1).usage, undefined);
+});
+
+test('registry attributes transcript usage per model without merging entries', async (t) => {
+    const relay = await createRelay({ port: 0 });
+    t.after(() => relay.close());
+    const stateHome = fs.mkdtempSync(path.join(os.tmpdir(), 'msc-reg-models-state-'));
+    const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'msc-reg-models-cwd-'));
+    const configDir = fs.mkdtempSync(path.join(os.tmpdir(), 'msc-reg-models-config-'));
+    t.after(() => {
+        for (const dir of [stateHome, cwd, configDir]) fs.rmSync(dir, { recursive: true, force: true });
+    });
+    fs.writeFileSync(path.join(stateHome, 'profiles.json'), '{}\n', { mode: 0o600 });
+    const taskId = `tsk_${'6'.repeat(32)}`;
+    createTaskRoot({
+        stateHome,
+        taskId,
+        name: 'msc-models',
+        cwd,
+        profileId: 'deepseek',
+        model: 'deepseek-flash[1m]',
+        profileConfigPath: path.join(stateHome, 'profiles.json'),
+    });
+    const agents = [{
+        id: 'fedcba98',
+        sessionId: 'native-models',
+        name: 'msc-models',
+        kind: 'background',
+        status: 'busy',
+        state: 'working',
+        pid: 1,
+    }];
+    const registry = new ManagedRegistry({
+        stateHome,
+        relayUrl: relay.url,
+        managerToken: relay.managerToken,
+        claudePath: process.execPath,
+        envForTask: () => ({ CLAUDE_CONFIG_DIR: configDir }),
+        registerManagedTask: (binding) => relay.registerManagedTask(binding),
+        appendEvent: (sessionId, event) => relay.appendManagedEvent(sessionId, event),
+        listAgents: () => agents,
+        scanMs: 1000,
+    });
+    const first = await registry.scan();
+    const sessionId = first[0].task.relay.sessionId;
+    const projectDir = cwd.replace(/[^A-Za-z0-9_-]/g, '-');
+    const transcript = path.join(configDir, 'projects', projectDir, 'native-models.jsonl');
+    fs.mkdirSync(path.dirname(transcript), { recursive: true });
+    const line = (model, content, usage) => JSON.stringify({
+        type: 'assistant',
+        message: { model, content, usage },
+    });
+    fs.writeFileSync(transcript, [
+        line('model-a', [{ type: 'text', text: 'answer' }], { input_tokens: 10 }),
+        line('model-a', [{ type: 'tool_use', id: 't1', name: 'Bash', input: {} }],
+            { input_tokens: 20 }),
+        line('model-b', [{ type: 'tool_use', id: 't2', name: 'Bash', input: {} }],
+            { input_tokens: 30 }),
+        JSON.stringify({ type: 'system', subtype: 'turn_duration' }),
+    ].join('\n') + '\n');
+    await registry.scan();
+    const session = relay.sessions.get(sessionId);
+    assert.equal(session.usage.calls, 3);
+    assert.equal(session.usage.inputTokens, 60);
+    assert.equal(session.usageByModel['model-a'].inputTokens, 30);
+    assert.equal(session.usageByModel['model-a'].calls, 2);
+    assert.equal(session.usageByModel['model-b'].inputTokens, 30);
+    assert.equal(session.usageByModel['model-b'].calls, 1);
+
+    // Two individually valid tool-only entries must not be merged into an
+    // out-of-bounds pending value.
+    const largeTranscript = path.join(configDir, 'projects', projectDir, 'native-large.jsonl');
+    agents[0] = { ...agents[0], sessionId: 'native-large' };
+    fs.writeFileSync(largeTranscript, [
+        line('model-a', [{ type: 'tool_use', id: 't3', name: 'Bash', input: {} }],
+            { input_tokens: 600_000_000_000 }),
+        line('model-a', [{ type: 'tool_use', id: 't4', name: 'Bash', input: {} }],
+            { input_tokens: 600_000_000_000 }),
+        JSON.stringify({ type: 'system', subtype: 'turn_duration' }),
+    ].join('\n') + '\n');
+    await registry.scan();
+    const large = relay.sessions.get(sessionId);
+    assert.equal(large.usage.inputTokens, 1_200_000_000_060);
+    assert.equal(large.usage.calls, 5);
 });

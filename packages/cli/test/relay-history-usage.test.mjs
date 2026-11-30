@@ -3,6 +3,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createRelay } from '../../server/src/relay.mjs';
+import { hydrateSession, serializeSession } from '../../server/src/relay/state.mjs';
 
 const PROVIDERS = [{
     id: 'fake', label: 'Fake', model: 'm1-demo', effort: 'low',
@@ -271,6 +272,125 @@ test('managed events drop only invalid usage, not the transcript event', async (
         && event.seq === result.seq);
     assert.equal(turnEnd.status, 'completed');
     assert.equal(turnEnd.usage, undefined);
+});
+
+test('assistant-usage events aggregate per call and require usage', async (t) => {
+    const relay = await createRelay({ port: 0, providers: PROVIDERS });
+    t.after(() => relay.close());
+    const pairToken = await pair(relay);
+    const session = await createSession(relay, pairToken);
+
+    let response = await postEvent(relay, session.workerToken, session.sessionId, {
+        type: 'assistant-usage',
+        model: 'model-a',
+        usage: { inputTokens: 10 },
+        eventId: 'usage-call-1',
+    });
+    assert.equal(response.status, 201);
+    response = await postEvent(relay, session.workerToken, session.sessionId, {
+        type: 'assistant-usage',
+        model: 'model-a',
+        usage: { inputTokens: 20 },
+        eventId: 'usage-call-2',
+    });
+    assert.equal(response.status, 201);
+    response = await postEvent(relay, session.workerToken, session.sessionId, {
+        type: 'assistant-usage',
+        eventId: 'usage-missing',
+    });
+    assert.equal(response.status, 400);
+    assert.equal(response.body.error, 'invalid_event_usage');
+
+    const stored = relay.sessions.get(session.sessionId);
+    assert.equal(stored.usage.inputTokens, 30);
+    assert.equal(stored.usage.calls, 2);
+    assert.equal(stored.usageByModel['model-a'].inputTokens, 30);
+});
+
+test('usage aggregation clamps at the safe integer limit', async (t) => {
+    const relay = await createRelay({ port: 0, providers: PROVIDERS });
+    t.after(() => relay.close());
+    const pairToken = await pair(relay);
+    const session = await createSession(relay, pairToken);
+    const stored = relay.sessions.get(session.sessionId);
+    stored.usage.inputTokens = Number.MAX_SAFE_INTEGER - 5;
+    relay.appendManagedEvent(session.sessionId, {
+        type: 'assistant-usage',
+        usage: { inputTokens: 1_000_000_000_000 },
+    });
+    assert.equal(stored.usage.inputTokens, Number.MAX_SAFE_INTEGER);
+    assert.equal(Number.isSafeInteger(stored.usage.inputTokens), true);
+    // The persisted snapshot must still hydrate.
+    const hydrated = hydrateSession(serializeSession(stored));
+    assert.equal(hydrated.usage.inputTokens, Number.MAX_SAFE_INTEGER);
+});
+
+test('legacy snapshots hydrate usageByModel without a normal prototype', async (t) => {
+    const relay = await createRelay({ port: 0, providers: PROVIDERS });
+    t.after(() => relay.close());
+    const pairToken = await pair(relay);
+    const session = await createSession(relay, pairToken);
+    const raw = serializeSession(relay.sessions.get(session.sessionId));
+    delete raw.usageByModel;
+    const hydrated = hydrateSession(raw);
+    assert.equal(Object.getPrototypeOf(hydrated.usageByModel), null);
+    hydrated.usageByModel['__proto__'] = { inputTokens: 1, calls: 1 };
+    assert.equal(Object.prototype.inputTokens, undefined);
+});
+
+test('history orders by the newest of state time and event time', async (t) => {
+    const relay = await createRelay({ port: 0, providers: PROVIDERS });
+    t.after(() => relay.close());
+    const pairToken = await pair(relay);
+    const older = await createSession(relay, pairToken);
+    const newerState = await createSession(relay, pairToken);
+    const a = relay.sessions.get(older.sessionId);
+    const b = relay.sessions.get(newerState.sessionId);
+    a.createdAt = '2020-01-01T00:00:00.000Z';
+    b.createdAt = '2020-01-01T00:00:00.000Z';
+    a.managedUpdatedAt = '2020-01-01T00:00:00.000Z';
+    b.managedUpdatedAt = '2020-01-01T00:00:01.000Z';
+    relay.appendManagedEvent(a.id, { type: 'assistant-message', content: 'newer event' });
+
+    const history = await call(`${relay.url}/v1/history?limit=10`, { token: pairToken });
+    assert.equal(history.status, 200);
+    assert.equal(history.body.items[0].sessionId, a.id);
+    assert.equal(history.body.items[1].sessionId, b.id);
+});
+
+test('history search scans all retained sessions and exposes paging', async (t) => {
+    const relay = await createRelay({ port: 0, providers: PROVIDERS });
+    t.after(() => relay.close());
+    const pairToken = await pair(relay);
+    const created = [];
+    for (let i = 0; i < 201; i += 1) {
+        created.push(await createSession(relay, pairToken));
+    }
+    const ids = [...relay.sessions.keys()];
+    ids.forEach((id, index) => {
+        const session = relay.sessions.get(id);
+        session.managedUpdatedAt = new Date(Date.now() - (index + 1) * 60_000).toISOString();
+    });
+    const target = created.at(-1);
+    await call(`${relay.url}/v1/sessions/${target.sessionId}/messages`, {
+        token: target.clientToken,
+        method: 'POST',
+        body: { content: 'needle in the oldest session' },
+    });
+
+    const search = await call(
+        `${relay.url}/v1/history?q=${encodeURIComponent('needle in the oldest')}`,
+        { token: pairToken },
+    );
+    assert.equal(search.status, 200);
+    assert.equal(search.body.items.length, 1);
+    assert.equal(search.body.items[0].sessionId, target.sessionId);
+
+    const paged = await call(`${relay.url}/v1/history?limit=10&offset=0`, { token: pairToken });
+    assert.equal(paged.status, 200);
+    assert.equal(paged.body.items.length, 10);
+    assert.equal(paged.body.hasMore, true);
+    assert.equal(paged.body.nextOffset, 10);
 });
 
 test('history and usage require a pair or manager token', async (t) => {

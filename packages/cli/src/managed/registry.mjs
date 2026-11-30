@@ -39,13 +39,6 @@ function transcriptUsage(message) {
     return any ? usage : null;
 }
 
-function mergeTranscriptUsage(base, extra) {
-    if (!base) return { ...extra };
-    for (const field of Object.keys(TRANSCRIPT_USAGE_FIELDS)) {
-        if (extra[field] !== undefined) base[field] = (base[field] || 0) + extra[field];
-    }
-    return base;
-}
 
 export class ManagedRegistry {
     constructor({
@@ -258,10 +251,7 @@ export class ManagedRegistry {
         }
         let state = this.transcripts.get(task.taskId);
         if (!state || state.file !== file) {
-            state = {
-                file, offset: 0, pending: '', line: 0,
-                pendingUsage: null, pendingUsageModel: null,
-            };
+            state = { file, offset: 0, pending: '', line: 0 };
             this.transcripts.set(task.taskId, state);
         }
         if (stat.size < state.offset) {
@@ -301,25 +291,25 @@ export class ManagedRegistry {
                     const model = typeof obj.message?.model === 'string'
                         && obj.message.model.length > 0 && obj.message.model.length <= 128
                         ? obj.message.model : null;
+                    // Each assistant transcript entry owns one API call. Emit
+                    // its usage separately so tool-only entries and subagent
+                    // models are never merged or misattributed.
                     if (usage) {
-                        state.pendingUsage = mergeTranscriptUsage(state.pendingUsage, usage);
-                        state.pendingUsageModel = model || state.pendingUsageModel;
+                        const usageBody = {
+                            type: 'assistant-usage', usage, eventId: `${eventId}-usage`,
+                        };
+                        if (model) usageBody.model = model;
+                        this.appendEvent(task.relay.sessionId, usageBody);
                     }
                     if (text.length > 0) {
                         const body = { type: 'assistant-message', content: text, eventId };
-                        if (state.pendingUsage) body.usage = state.pendingUsage;
-                        if (state.pendingUsageModel) body.model = state.pendingUsageModel;
+                        if (model) body.model = model;
                         this.appendEvent(task.relay.sessionId, body);
-                        state.pendingUsage = null;
-                        state.pendingUsageModel = null;
                     }
                 } else if (obj.type === 'system' && obj.subtype === 'turn_duration') {
-                    const body = { type: 'turn-end', status: 'completed', eventId };
-                    if (state.pendingUsage) body.usage = state.pendingUsage;
-                    if (state.pendingUsageModel) body.model = state.pendingUsageModel;
-                    this.appendEvent(task.relay.sessionId, body);
-                    state.pendingUsage = null;
-                    state.pendingUsageModel = null;
+                    this.appendEvent(task.relay.sessionId, {
+                        type: 'turn-end', status: 'completed', eventId,
+                    });
                 }
             } catch (error) {
                 this.onLog(`managed transcript ${task.taskId}: ${error.code || error.message}`);

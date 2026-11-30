@@ -68,17 +68,20 @@ chmod 600 /absolute/private/state.key
 
 ## Token estimates and history
 
-Managed sessions read token usage from each Claude Code transcript assistant
-entry and aggregate input, output, cache-read and cache-write tokens. The relay
-never reads provider balances or quotas; those remain `NO_DATA`. When `pricing`
+Managed sessions emit one `assistant-usage` event per Claude Code transcript
+assistant entry and aggregate input, output, cache-read and cache-write tokens
+per session and model. The relay never reads provider balances or quotas; those
+remain `NO_DATA`. When `pricing`
 is configured, `GET /v1/usage` and each session's `usage` include an estimated
 cost in USD. Models without a price entry are listed in `unpricedModels` and
 leave the estimate `null` rather than guessing.
 
 `GET /v1/history` lists retained sessions (newest first) and supports a bounded
 case-insensitive search over user messages, assistant output, approvals,
-decisions and turn results. `GET /v1/history/:sessionId` returns the last 200
-messages and relevant events read-only. History is limited to sessions retained
+decisions and turn results. Search scans every retained session;
+`limit`/`offset` page the results and `nextOffset` is returned when more remain.
+`GET /v1/history/:sessionId` returns the last 200 messages and relevant events
+read-only. History is limited to sessions retained
 in memory: `maxClosedSessions` controls how many closed sessions survive. The
 phone's History screen uses these endpoints; it never exposes worker or client
 tokens.

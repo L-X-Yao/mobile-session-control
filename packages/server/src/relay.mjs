@@ -137,6 +137,7 @@ const MAX_HISTORY_QUERY_CHARS = 128;
 const MAX_HISTORY_ITEMS = 100;
 const MAX_HISTORY_MATCHES = 5;
 const MAX_HISTORY_SCAN_SESSIONS = 200;
+const MAX_HISTORY_QUERY_SESSIONS = 1000;
 const MAX_HISTORY_SCAN_RECORDS = 2000;
 const MAX_HISTORY_DETAIL_RECORDS = 200;
 const MAX_HISTORY_TEXT_CHARS = 2000;
@@ -166,9 +167,16 @@ function emptyUsage() {
     };
 }
 
+function safeAdd(a, b) {
+    const sum = (a || 0) + (b || 0);
+    return sum > Number.MAX_SAFE_INTEGER ? Number.MAX_SAFE_INTEGER : sum;
+}
+
 function addUsage(target, usage) {
-    for (const field of USAGE_FIELDS) target[field] += usage[field] || 0;
-    target.calls += 1;
+    for (const field of USAGE_FIELDS) {
+        target[field] = safeAdd(target[field], usage[field]);
+    }
+    target.calls = safeAdd(target.calls, 1);
     return target;
 }
 
@@ -242,6 +250,13 @@ function validateEvent(body) {
         if (body.usage !== undefined && !validUsage(body.usage)) {
             return 'invalid_event_usage';
         }
+    }
+    if (body.type === 'assistant-usage') {
+        if (body.usage === undefined || !validUsage(body.usage)) {
+            return 'invalid_event_usage';
+        }
+        if (body.model !== undefined && !isText(body.model, 128)) return 'invalid_event_model';
+        if (body.content !== undefined) return 'invalid_event_content';
     }
     if (body.type === 'turn-end') {
         if (!TURN_STATUSES.has(body.status)) return 'invalid_turn_status';
@@ -1066,15 +1081,17 @@ export async function createRelay({
             const byModel = Object.create(null);
             for (const session of sessions.values()) {
                 if (session.usage) {
-                    for (const field of USAGE_FIELDS) usage[field] += session.usage[field] || 0;
-                    usage.calls += session.usage.calls || 0;
+                    for (const field of USAGE_FIELDS) {
+                        usage[field] = safeAdd(usage[field], session.usage[field]);
+                    }
+                    usage.calls = safeAdd(usage.calls, session.usage.calls);
                 }
                 for (const [model, entry] of Object.entries(session.usageByModel || {})) {
                     byModel[model] ||= emptyUsage();
                     for (const field of USAGE_FIELDS) {
-                        byModel[model][field] += entry[field] || 0;
+                        byModel[model][field] = safeAdd(byModel[model][field], entry[field]);
                     }
-                    byModel[model].calls += entry.calls || 0;
+                    byModel[model].calls = safeAdd(byModel[model].calls, entry.calls);
                 }
             }
             const models = Object.create(null);
@@ -1135,24 +1152,56 @@ export async function createRelay({
                         return;
                     }
                 }
+                let offset = 0;
+                const rawOffset = url.searchParams.get('offset');
+                if (rawOffset !== null) {
+                    if (!/^[0-9]+$/.test(rawOffset)) {
+                        sendJson(res, 400, { error: 'invalid_offset' });
+                        return;
+                    }
+                    offset = Number(rawOffset);
+                    if (offset > 1_000_000) {
+                        sendJson(res, 400, { error: 'invalid_offset' });
+                        return;
+                    }
+                }
                 const needle = query.toLowerCase();
-                const sorted = [...sessions.values()]
+                const source = [...sessions.values()]
                     .filter((session) => beforeMs === null
                         || Date.parse(sessionUpdatedAt(session)) < beforeMs)
-                    .sort((a, b) => sessionUpdatedAt(b).localeCompare(sessionUpdatedAt(a)))
-                    .slice(0, MAX_HISTORY_SCAN_SESSIONS);
+                    .sort((a, b) => {
+                        const byTime = sessionUpdatedAt(b).localeCompare(sessionUpdatedAt(a));
+                        return byTime !== 0 ? byTime : a.id.localeCompare(b.id);
+                    });
+                // A search must be able to reach any retained session, so it
+                // scans a wider page than the unfiltered recent list. offset
+                // gives the caller a usable next page when the page is capped.
+                const windowSize = needle
+                    ? MAX_HISTORY_QUERY_SESSIONS : MAX_HISTORY_SCAN_SESSIONS;
+                const candidates = source.slice(offset, offset + windowSize);
                 const items = [];
+                let consumed = 0;
                 let hasMore = false;
-                for (const session of sorted) {
+                let nextOffset = null;
+                for (const session of candidates) {
+                    consumed += 1;
                     const item = historyItem(session, needle || null);
                     if (needle && item.matchCount === 0) continue;
                     items.push(item);
                     if (items.length > limit) {
+                        // The extra item belongs to the next page.
                         hasMore = true;
+                        nextOffset = offset + consumed - 1;
                         break;
                     }
                 }
-                sendJson(res, 200, { items: items.slice(0, limit), hasMore, tokenTtlMs });
+                if (!hasMore && source.length > offset + candidates.length) {
+                    hasMore = true;
+                    nextOffset = offset + candidates.length;
+                }
+                sendJson(res, 200, {
+                    items: items.slice(0, limit), hasMore, nextOffset, tokenTtlMs,
+                });
                 return;
             }
             if (parts.length === 3) {
@@ -2322,7 +2371,8 @@ export async function createRelay({
                 event.questions = body.questions;
             }
             if (body.type === 'assistant-message') event.content = body.content;
-            if (body.type === 'assistant-message' || body.type === 'turn-end') {
+            if (body.type === 'assistant-message' || body.type === 'assistant-usage'
+                || body.type === 'turn-end') {
                 if (body.model !== undefined) event.model = body.model;
                 if (body.usage !== undefined) {
                     event.usage = { ...body.usage };
@@ -2892,10 +2942,16 @@ export async function createRelay({
     }
 
     function sessionUpdatedAt(session) {
-        return session.managedUpdatedAt
-            || session.events.at(-1)?.at
-            || session.closedAt
-            || session.createdAt;
+        const candidates = [
+            session.managedUpdatedAt,
+            session.events.at(-1)?.at,
+            session.closedAt,
+            session.createdAt,
+        ].filter((value) => typeof value === 'string' && Number.isFinite(Date.parse(value)));
+        if (candidates.length === 0) return session.createdAt || '';
+        return candidates.reduce((latest, value) => (
+            Date.parse(value) >= Date.parse(latest) ? value : latest
+        ));
     }
 
     function historySnippet(text, needle) {
@@ -3382,7 +3438,8 @@ export async function createRelay({
     function appendManagedEvent(sessionId, body) {
         const session = sessions.get(sessionId);
         if (!session || session.closedAt) return null;
-        if (!body || (body.type !== 'assistant-message' && body.type !== 'turn-end')) {
+        if (!body || (body.type !== 'assistant-message'
+            && body.type !== 'assistant-usage' && body.type !== 'turn-end')) {
             return null;
         }
         if (body.eventId !== undefined && session.eventsById.has(body.eventId)) {
@@ -3393,6 +3450,9 @@ export async function createRelay({
             if (typeof body.content !== 'string' || body.content.length === 0
                 || body.content.length > 100000) return null;
             event.content = body.content;
+        }
+        if (body.type === 'assistant-usage') {
+            if (body.usage === undefined || !validUsage(body.usage)) return null;
         }
         if (body.type === 'turn-end') {
             if (!TURN_STATUSES.has(body.status)) return null;
