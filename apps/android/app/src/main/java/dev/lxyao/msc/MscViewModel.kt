@@ -59,9 +59,13 @@ class MscViewModel(application: Application) : AndroidViewModel(application) {
     )
     val state = _state.asStateFlow()
     private var pollJob: Job? = null
+    private val serverGeneration = RequestGeneration()
+    private val chatGeneration = RequestGeneration()
+    private val historyGeneration = RequestGeneration()
     private val keepers = mutableMapOf<String, TokenKeeper>()
 
     init {
+        retryPendingRemovals()
         if (store.activeServer() != null) {
             loadSessions()
             registerStoredPush()
@@ -96,6 +100,7 @@ class MscViewModel(application: Application) : AndroidViewModel(application) {
                     ttlMs = issued.ttlMs,
                     issuedAtMs = System.currentTimeMillis(),
                 )
+                serverGeneration.bump()
                 _state.update {
                     it.copy(
                         busy = false,
@@ -132,6 +137,7 @@ class MscViewModel(application: Application) : AndroidViewModel(application) {
 
     fun loadSessions() {
         val server = _state.value.activeServer ?: store.activeServer() ?: return
+        val generation = serverGeneration.current()
         _state.update { it.copy(busy = true, error = null, activeServer = server) }
         viewModelScope.launch(Dispatchers.IO) {
             try {
@@ -144,6 +150,7 @@ class MscViewModel(application: Application) : AndroidViewModel(application) {
                 val inbox = client.inbox(server.baseUrl, token).map {
                     it.copy(serverId = server.id, serverLabel = server.label)
                 }
+                if (!serverGeneration.isCurrent(generation)) return@launch
                 _state.update {
                     it.copy(
                         busy = false,
@@ -158,6 +165,7 @@ class MscViewModel(application: Application) : AndroidViewModel(application) {
                     )
                 }
             } catch (error: Exception) {
+                if (!serverGeneration.isCurrent(generation)) return@launch
                 _state.update { it.copy(busy = false, error = error.message, status = "加载失败") }
             }
         }
@@ -165,6 +173,7 @@ class MscViewModel(application: Application) : AndroidViewModel(application) {
 
     fun switchServer(id: String) {
         val server = store.server(id) ?: return
+        serverGeneration.bump()
         store.setActiveServer(id)
         _state.update {
             it.copy(
@@ -208,14 +217,8 @@ class MscViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun removeServer(id: String) {
-        val endpoint = store.pushEndpoint
-        val removed = store.server(id)
-        val token = removed?.let { store.deviceStamp(it.id)?.token }
-        if (endpoint != null && removed != null && token != null) {
-            viewModelScope.launch(Dispatchers.IO) {
-                runCatching { client.unregisterPush(removed.baseUrl, token, endpoint) }
-            }
-        }
+        val removed = store.server(id) ?: return
+        serverGeneration.bump()
         store.removeServer(id)
         val active = store.activeServer()
         _state.update {
@@ -229,7 +232,45 @@ class MscViewModel(application: Application) : AndroidViewModel(application) {
                 screen = if (active == null) Screen.Pair else Screen.Sessions,
             )
         }
+        unregisterTombstone(removed)
         if (active != null) loadSessions()
+    }
+
+    private fun retryPendingRemovals() {
+        val removed = store.removedServers()
+        if (removed.isEmpty()) return
+        if (store.pushEndpoint == null) {
+            removed.forEach { store.purgeRemovedServer(it.id) }
+            return
+        }
+        removed.forEach(::unregisterTombstone)
+    }
+
+    private fun unregisterTombstone(server: ServerConfig) {
+        val endpoint = store.pushEndpoint ?: run {
+            store.purgeRemovedServer(server.id)
+            return
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            // The tombstone keeps this server's credentials until the endpoint
+            // is gone, so a renewal can still authenticate the unregister.
+            val token = tokens(server).deviceToken()
+            if (token == null) {
+                store.purgeRemovedServer(server.id)
+                return@launch
+            }
+            try {
+                client.unregisterPush(server.baseUrl, token, endpoint)
+                store.purgeRemovedServer(server.id)
+            } catch (error: MscHttpException) {
+                if (error.status == 401 || error.status == 403) {
+                    store.purgeRemovedServer(server.id)
+                }
+                // Other statuses keep the tombstone for the next retry.
+            } catch (_: Exception) {
+                // Offline: keep the tombstone and retry on the next start.
+            }
+        }
     }
 
     fun selectProvider(id: String) = _state.update { it.copy(selectedProviderId = id) }
@@ -248,6 +289,7 @@ class MscViewModel(application: Application) : AndroidViewModel(application) {
             _state.update { it.copy(error = "Provider 不可用") }
             return
         }
+        val generation = serverGeneration.current()
         _state.update { it.copy(busy = true, error = null, status = "创建会话中") }
         viewModelScope.launch(Dispatchers.IO) {
             try {
@@ -261,6 +303,7 @@ class MscViewModel(application: Application) : AndroidViewModel(application) {
                     store.deviceStamp(server.id)?.ttlMs ?: 0L,
                     System.currentTimeMillis(),
                 )
+                if (!serverGeneration.isCurrent(generation)) return@launch
                 _state.update { it.copy(busy = false, status = "会话已创建") }
                 loadSessions()
                 openSession(
@@ -276,6 +319,7 @@ class MscViewModel(application: Application) : AndroidViewModel(application) {
                     ),
                 )
             } catch (error: Exception) {
+                if (!serverGeneration.isCurrent(generation)) return@launch
                 _state.update { it.copy(busy = false, error = error.message, status = "创建失败") }
             }
         }
@@ -286,10 +330,11 @@ class MscViewModel(application: Application) : AndroidViewModel(application) {
             _state.update { it.copy(error = "会话已关闭") }
             return
         }
-        val server = session.serverId?.let(store::server)
-            ?: _state.value.activeServer
-            ?: store.activeServer()
-            ?: return
+        val server = session.serverId?.let(store::server) ?: run {
+            _state.update { it.copy(error = "会话缺少服务器来源，拒绝打开") }
+            return
+        }
+        val generation = serverGeneration.current()
         val stamp = store.sessionStamp(server.id, session.sessionId)
         val due = stamp == null
             || (session.kind == "managed" && tokenDue(System.currentTimeMillis(), stamp))
@@ -308,6 +353,9 @@ class MscViewModel(application: Application) : AndroidViewModel(application) {
                     val issued = client.mintClientToken(
                         server.baseUrl, device, session.sessionId,
                     )
+                    if (!serverGeneration.isCurrent(generation) || store.server(server.id) == null) {
+                        return@launch
+                    }
                     store.saveSessionToken(
                         server.id,
                         session.sessionId,
@@ -318,6 +366,7 @@ class MscViewModel(application: Application) : AndroidViewModel(application) {
                     _state.update { it.copy(busy = false) }
                     openReadySession(server, session)
                 } catch (error: Exception) {
+                    if (!serverGeneration.isCurrent(generation)) return@launch
                     _state.update {
                         it.copy(busy = false, error = error.message, status = "打开失败")
                     }
@@ -330,6 +379,7 @@ class MscViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun openReadySession(server: ServerConfig, session: SessionInfo) {
         pollJob?.cancel()
+        chatGeneration.bump()
         _state.update {
             it.copy(
                 screen = Screen.Chat,
@@ -346,6 +396,7 @@ class MscViewModel(application: Application) : AndroidViewModel(application) {
 
     private suspend fun poll(server: ServerConfig, sessionId: String) {
         val base = server.baseUrl
+        val generation = chatGeneration.current()
         var lastSeq = 0L
         while (_state.value.screen == Screen.Chat && _state.value.active?.sessionId == sessionId) {
             try {
@@ -357,6 +408,11 @@ class MscViewModel(application: Application) : AndroidViewModel(application) {
                     return
                 }
                 val events = client.events(base, token, sessionId, lastSeq)
+                if (!chatGeneration.isCurrent(generation)
+                    || _state.value.chatServer?.id != server.id
+                    || _state.value.active?.sessionId != sessionId) {
+                    return
+                }
                 if (events.isNotEmpty()) {
                     lastSeq = maxOf(lastSeq, events.maxOf { it.seq })
                     val status = when (val last = events.lastOrNull()) {
@@ -418,6 +474,7 @@ class MscViewModel(application: Application) : AndroidViewModel(application) {
     fun backToSessions() {
         pollJob?.cancel()
         pollJob = null
+        chatGeneration.bump()
         _state.update {
             it.copy(
                 screen = Screen.Sessions,
@@ -448,16 +505,20 @@ class MscViewModel(application: Application) : AndroidViewModel(application) {
         val server = _state.value.activeServer ?: return
         val base = server.baseUrl
         val query = _state.value.historyQuery.trim()
+        val generation = serverGeneration.current()
+        val request = historyGeneration.bump()
         _state.update { it.copy(historyLoading = true, error = null) }
         viewModelScope.launch(Dispatchers.IO) {
             try {
                 val token = tokens(server).deviceToken()
                     ?: throw IllegalStateException("token 失效，请重新配对")
                 val items = client.history(base, token, query)
+                if (!serverGeneration.isCurrent(generation) || !historyGeneration.isCurrent(request)) return@launch
                 _state.update {
                     it.copy(historyLoading = false, historyItems = items, status = "历史 ${items.size} 条")
                 }
             } catch (error: Exception) {
+                if (!serverGeneration.isCurrent(generation) || !historyGeneration.isCurrent(request)) return@launch
                 _state.update {
                     it.copy(historyLoading = false, error = error.message, status = "历史加载失败")
                 }
@@ -468,12 +529,15 @@ class MscViewModel(application: Application) : AndroidViewModel(application) {
     fun openHistoryItem(item: HistoryItem) {
         val server = _state.value.activeServer ?: return
         val base = server.baseUrl
+        val generation = serverGeneration.current()
+        val request = historyGeneration.bump()
         _state.update { it.copy(historyLoading = true, error = null) }
         viewModelScope.launch(Dispatchers.IO) {
             try {
                 val token = tokens(server).deviceToken()
                     ?: throw IllegalStateException("token 失效，请重新配对")
                 val detail = client.historyDetail(base, token, item.sessionId)
+                if (!serverGeneration.isCurrent(generation) || !historyGeneration.isCurrent(request)) return@launch
                 _state.update {
                     it.copy(
                         screen = Screen.HistoryDetail,
@@ -482,6 +546,7 @@ class MscViewModel(application: Application) : AndroidViewModel(application) {
                     )
                 }
             } catch (error: Exception) {
+                if (!serverGeneration.isCurrent(generation) || !historyGeneration.isCurrent(request)) return@launch
                 _state.update { it.copy(historyLoading = false, error = error.message) }
             }
         }
