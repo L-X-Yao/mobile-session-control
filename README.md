@@ -103,6 +103,7 @@ npm run test:coverage
 npm run precommit
 npm run review:packet -- --with-tests
 npm run hooks:install
+npm run msc -- attach <taskId|name>
 npm run msc -- audit export --format json
 npm run revoke:device -- --state-file <absolute>
 npm run restore:drill -- --backup <absolute.tgz>

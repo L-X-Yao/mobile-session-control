@@ -50,6 +50,21 @@ a normal terminal. One relay then has one provider environment: sessions
 created under a different provider are listed, but resume against the relay's
 endpoint. Configure profiles to route each session to its own provider.
 
+## Computer-side attach
+
+A managed task can be opened in the native Claude terminal on the computer:
+
+```sh
+node packages/cli/src/managed/cli.mjs attach <taskId|name>
+```
+
+The command writes `presence.json` while the terminal is attached, so the phone
+shows that task as read-only; closing the terminal removes the presence file.
+This is the only terminal fallback: the Android and PWA clients do not embed a
+terminal emulator. Native sessions listed by takeover mode are separate from
+managed task roots; `msc attach` operates on a managed task root with a native
+background short ID.
+
 ## Durable service mode
 
 The standalone script and the durable service share the same catalog and label
