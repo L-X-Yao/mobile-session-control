@@ -26,6 +26,7 @@ import { ManagedRegistry } from './managed/registry.mjs';
 import { ManagedInputBridge } from './managed/input-bridge.mjs';
 import {
     START_PROJECT_ID_RE, canonicalStartCwd, createPhoneTaskStarter,
+    writeManagedProfilesFile,
 } from './managed/start-from-phone.mjs';
 
 const FAKE_HOST = fileURLToPath(new URL('./testing/fake-session-host.mjs', import.meta.url));
@@ -193,6 +194,9 @@ function priceTable(value) {
 function startFromPhone(value, native) {
     if (value === undefined || value === null) return null;
     if (!native) throw new Error('SERVICE_START_REQUIRES_NATIVE');
+    if (!Array.isArray(native.profiles) || native.profiles.length === 0) {
+        throw new Error('SERVICE_START_PROFILES_REQUIRED');
+    }
     if (typeof value !== 'object' || Array.isArray(value)) {
         throw new Error('SERVICE_START_INVALID');
     }
@@ -479,6 +483,12 @@ export async function runService(config) {
     let managedRegistryRef = null;
     let managedInput = null;
     let taskStart = null;
+    let managedProfilesPath = null;
+    if (config.native?.profiles?.length) {
+        managedProfilesPath = writeManagedProfilesFile(
+            resolveStateHome(), config.native.profiles,
+        );
+    }
     if (config.startFromPhone) {
         const stateHome = resolveStateHome();
         const profiles = new Map(config.native.profiles.map((profile) => [profile.id, profile]));
@@ -509,7 +519,7 @@ export async function runService(config) {
             start: createPhoneTaskStarter({
                 stateHome,
                 projects: config.startFromPhone.projects,
-                profileConfigPath: path.join(stateHome, 'service-profiles.json'),
+                profileConfigPath: managedProfilesPath,
                 claudePath: config.native.claudePath,
                 envForTask: (task) => {
                     const profile = profiles.get(task.profileId);

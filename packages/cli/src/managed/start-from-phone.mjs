@@ -5,7 +5,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { createTaskRoot, writeTask } from './task-root.mjs';
-import { startManagedTask } from './native-bg.mjs';
+import { startManagedTaskAsync, stopManagedTaskAsync } from './native-bg.mjs';
 
 export const START_PROJECT_ID_RE = /^[a-z0-9][a-z0-9_-]{1,63}$/;
 export const MAX_START_GOAL_CHARS = 2000;
@@ -49,13 +49,35 @@ export function validStartGoal(value) {
     return goal;
 }
 
+export function writeManagedProfilesFile(stateHome, profiles) {
+    if (typeof stateHome !== 'string' || !path.isAbsolute(stateHome)) {
+        fail('START_STATE_HOME_INVALID');
+    }
+    if (!Array.isArray(profiles) || profiles.length === 0) {
+        fail('START_PROFILES_INVALID');
+    }
+    fs.mkdirSync(stateHome, { recursive: true, mode: 0o700 });
+    fs.chmodSync(stateHome, 0o700);
+    const file = path.join(stateHome, 'service-profiles.json');
+    const temp = `${file}.tmp`;
+    fs.writeFileSync(temp, `${JSON.stringify({ profiles }, null, 2)}\n`, {
+        mode: 0o600,
+        flag: 'w',
+    });
+    fs.chmodSync(temp, 0o600);
+    fs.renameSync(temp, file);
+    fs.chmodSync(file, 0o600);
+    return file;
+}
+
 export function createPhoneTaskStarter({
     stateHome,
     projects,
     profileConfigPath,
     claudePath,
     envForTask,
-    startTask = startManagedTask,
+    startTask = startManagedTaskAsync,
+    stopTask = stopManagedTaskAsync,
     onAudit = () => {},
     now = () => new Date(),
 }) {
@@ -136,9 +158,10 @@ export function createPhoneTaskStarter({
             });
             throw error;
         }
+        const env = envForTask(task);
+        let started;
         try {
-            const env = envForTask(task);
-            const started = startTask({
+            started = await startTask({
                 claudePath,
                 env,
                 cwd,
@@ -147,35 +170,15 @@ export function createPhoneTaskStarter({
                 settingsPath: paths.hookSettings,
                 prompt: text,
             });
-            task.native = {
-                shortId: started.shortId,
-                sessionId: null,
-                pid: null,
-            };
-            task.state = 'starting';
-            writeTask(paths.taskFile, task, now());
-            onAudit({
-                action: 'phone-task-start',
-                result: 'started',
-                projectId,
-                taskId,
-                profileId: project.profileId,
-                goalLength: text.length,
-                at: now().toISOString(),
-            });
-            return {
-                taskId,
-                name,
-                projectId,
-                profileId: project.profileId,
-                model: project.model,
-                state: 'starting',
-            };
         } catch (error) {
             task.state = 'failed';
             task.reasonCode = error.code || 'BACKGROUND_START_FAILED';
             task.reasonMessage = 'claude --bg failed';
-            writeTask(paths.taskFile, task, now());
+            try {
+                writeTask(paths.taskFile, task, now());
+            } catch {
+                // The audit below still records the failure.
+            }
             onAudit({
                 action: 'phone-task-start',
                 result: 'failed',
@@ -186,5 +189,68 @@ export function createPhoneTaskStarter({
             });
             throw error;
         }
+        task.native = {
+            shortId: started.shortId,
+            sessionId: null,
+            pid: null,
+        };
+        task.state = 'starting';
+        try {
+            writeTask(paths.taskFile, task, now());
+        } catch (error) {
+            // The native process is already running; if the task snapshot
+            // cannot be written, stop it so it cannot run untracked.
+            let stopped = false;
+            try {
+                await stopTask({
+                    claudePath,
+                    env,
+                    cwd,
+                    shortId: started.shortId,
+                });
+                stopped = true;
+            } catch {
+                // The audit records the short id for manual cleanup.
+            }
+            try {
+                task.state = 'failed';
+                task.reasonCode = 'START_PERSIST_FAILED';
+                task.reasonMessage = 'task snapshot write failed after start';
+                writeTask(paths.taskFile, task, now());
+            } catch {
+                // Still unable to persist; the audit is the durable record.
+            }
+            onAudit({
+                action: 'phone-task-start',
+                result: 'failed',
+                projectId,
+                taskId,
+                reason: 'START_PERSIST_FAILED',
+                shortId: started.shortId,
+                stopped,
+                at: now().toISOString(),
+            });
+            const failure = new Error('START_PERSIST_FAILED');
+            failure.code = 'START_PERSIST_FAILED';
+            failure.stopped = stopped;
+            throw failure;
+        }
+        onAudit({
+            action: 'phone-task-start',
+            result: 'started',
+            projectId,
+            taskId,
+            profileId: project.profileId,
+            goalLength: text.length,
+            at: now().toISOString(),
+        });
+        return {
+            taskId,
+            name,
+            projectId,
+            profileId: project.profileId,
+            model: project.model,
+            state: 'starting',
+        };
     };
 }

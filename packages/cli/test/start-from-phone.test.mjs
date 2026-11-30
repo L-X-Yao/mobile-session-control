@@ -5,9 +5,20 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import {
     canonicalStartCwd, createPhoneTaskStarter, validStartGoal,
+    writeManagedProfilesFile,
 } from '../src/managed/start-from-phone.mjs';
+import {
+    startManagedTaskAsync, stopManagedTaskAsync,
+} from '../src/managed/native-bg.mjs';
+import { validateNativeProfiles } from '../src/native/profiles.mjs';
+
+const CLI = path.resolve(
+    path.dirname(fileURLToPath(import.meta.url)), '../src/managed/cli.mjs',
+);
 
 function tempDir(t, prefix) {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -30,8 +41,19 @@ test('start goal rejects option-like and control input', () => {
 test('starter creates a task root and audits a successful start', async (t) => {
     const stateHome = tempDir(t, 'msc-start-state-');
     const projectDir = tempDir(t, 'msc-start-cwd-');
-    const profileConfigPath = path.join(stateHome, 'profiles.json');
-    fs.writeFileSync(profileConfigPath, '{}\n', { mode: 0o600 });
+    const configDir = path.join(stateHome, 'claude-config');
+    fs.mkdirSync(configDir, { mode: 0o700 });
+    const profileConfigPath = writeManagedProfilesFile(stateHome, [{
+        id: 'deepseek',
+        label: 'DeepSeek',
+        configDir,
+        defaultModel: 'm1-demo',
+    }]);
+    assert.equal(fs.statSync(profileConfigPath).mode & 0o777, 0o600);
+    assert.equal(validateNativeProfiles(
+        JSON.parse(fs.readFileSync(profileConfigPath, 'utf8')).profiles,
+        { home: stateHome },
+    ).length, 1);
     const audits = [];
     let started = null;
     const starter = createPhoneTaskStarter({
@@ -125,4 +147,121 @@ test('starter rejects unknown projects, changed cwd and spawn failure', async (t
     assert.equal(failed.result, 'failed');
     assert.equal(failed.reason, 'BACKGROUND_START_FAILED');
     assert.ok(failed.taskId);
+});
+
+test('starter stops a spawned task when the post-spawn snapshot cannot be written', async (t) => {
+    const stateHome = tempDir(t, 'msc-start-persist-state-');
+    const projectDir = tempDir(t, 'msc-start-persist-cwd-');
+    const profileConfigPath = path.join(stateHome, 'profiles.json');
+    fs.writeFileSync(profileConfigPath, '{}\n', { mode: 0o600 });
+    let stoppedShortId = null;
+    const audits = [];
+    const starter = createPhoneTaskStarter({
+        stateHome,
+        projects: [{
+            id: 'proj_a', label: 'A',
+            cwd: canonicalStartCwd(projectDir),
+            profileId: 'deepseek', model: 'model',
+        }],
+        profileConfigPath,
+        claudePath: process.execPath,
+        envForTask: () => ({ HOME: stateHome }),
+        startTask: ({ settingsPath }) => {
+            const taskFile = path.join(path.dirname(settingsPath), '..', 'task.json');
+            fs.chmodSync(taskFile, 0o400);
+            return { shortId: 'abcd1234' };
+        },
+        stopTask: async ({ shortId }) => { stoppedShortId = shortId; },
+        onAudit: (record) => audits.push(record),
+    });
+    await assert.rejects(
+        () => starter({ projectId: 'proj_a', goal: 'x' }),
+        (error) => error.code === 'START_PERSIST_FAILED' && error.stopped === true,
+    );
+    assert.equal(stoppedShortId, 'abcd1234');
+    const audit = audits.at(-1);
+    assert.equal(audit.reason, 'START_PERSIST_FAILED');
+    assert.equal(audit.shortId, 'abcd1234');
+    assert.equal(audit.stopped, true);
+});
+
+test('async native start yields the event loop and stop uses the async path', async (t) => {
+    const dir = tempDir(t, 'msc-start-async-');
+    const script = path.join(dir, 'claude');
+    fs.writeFileSync(script, '#!/bin/sh\nsleep 0.3\nprintf "backgrounded \\302\\267 abc12345 \\302\\267 demo\\n"\n', {
+        mode: 0o755,
+    });
+    fs.chmodSync(script, 0o755);
+    let ticks = 0;
+    const timer = setInterval(() => { ticks += 1; }, 25);
+    try {
+        const result = await startManagedTaskAsync({
+            claudePath: script,
+            env: {},
+            cwd: dir,
+            name: 'demo',
+            model: 'm1-demo',
+            settingsPath: path.join(dir, 'settings.json'),
+            prompt: 'hello',
+        });
+        assert.equal(result.shortId, 'abc12345');
+    } finally {
+        clearInterval(timer);
+    }
+    assert.ok(ticks >= 3, `event loop blocked, ticks=${ticks}`);
+
+    const stopScript = path.join(dir, 'claude-stop');
+    fs.writeFileSync(stopScript, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+    fs.chmodSync(stopScript, 0o755);
+    await stopManagedTaskAsync({
+        claudePath: stopScript, env: {}, cwd: dir, shortId: 'abc12345',
+    });
+});
+
+test('a phone-started task root is usable by the computer CLI stop path', async (t) => {
+    const base = tempDir(t, 'msc-start-cli-');
+    const stateHome = path.join(base, 'msc');
+    fs.mkdirSync(stateHome, { mode: 0o700 });
+    const projectDir = tempDir(t, 'msc-start-cli-cwd-');
+    const configDir = path.join(stateHome, 'claude-config');
+    fs.mkdirSync(configDir, { mode: 0o700 });
+    const profilesPath = writeManagedProfilesFile(stateHome, [{
+        id: 'deepseek',
+        label: 'DeepSeek',
+        configDir,
+        defaultModel: 'm1-demo',
+    }]);
+    const starter = createPhoneTaskStarter({
+        stateHome,
+        projects: [{
+            id: 'proj_a',
+            label: 'A',
+            cwd: canonicalStartCwd(projectDir),
+            profileId: 'deepseek',
+            model: 'm1-demo',
+        }],
+        profileConfigPath: profilesPath,
+        claudePath: process.execPath,
+        envForTask: () => ({ HOME: stateHome }),
+        startTask: () => ({ shortId: 'abcd1234' }),
+    });
+    const started = await starter({ projectId: 'proj_a', goal: 'run tests' });
+    const fakeClaude = path.join(base, 'claude');
+    fs.writeFileSync(fakeClaude, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+    fs.chmodSync(fakeClaude, 0o755);
+    const stopped = spawnSync(process.execPath, [CLI, 'stop', started.taskId], {
+        env: {
+            ...process.env,
+            HOME: stateHome,
+            XDG_STATE_HOME: base,
+            MSC_CLAUDE_PATH: fakeClaude,
+        },
+        encoding: 'utf8',
+    });
+    assert.equal(stopped.status, 0, stopped.stderr);
+    assert.match(stopped.stdout, /"state":"stopped"/);
+    const task = JSON.parse(fs.readFileSync(
+        path.join(stateHome, 'tasks', started.taskId, 'task.json'), 'utf8',
+    ));
+    assert.equal(task.state, 'stopped');
 });

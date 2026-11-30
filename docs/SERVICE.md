@@ -93,8 +93,13 @@ configured.
 ```
 
 A task started this way is a normal managed task root; the registry binds it to
-a relay session on the next scan. Real Claude, providers and the phone remain
-`NO_DATA` until separately validated.
+a relay session on the next scan. The service writes
+`$XDG_STATE_HOME/msc/service-profiles.json` (mode 0600) so the computer-side
+`msc stop`/`attach` path can load the same profiles. The Claude start is
+asynchronous, so the relay keeps serving approvals and Stop while it runs. If
+the task snapshot cannot be written after Claude started, the service stops the
+new background session and records `START_PERSIST_FAILED` in the audit. Real
+Claude, providers and the phone remain `NO_DATA` until separately validated.
 
 ## Token estimates and history
 

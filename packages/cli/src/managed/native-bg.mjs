@@ -1,7 +1,7 @@
 // Native Claude Code background-session adapter for managed tasks.
 import fs from 'node:fs';
 import path from 'node:path';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 
 const BACKGROUND_LINE = /backgrounded\s+·\s+([0-9a-f]{8})\s+·\s+(.+)/;
 const SHORT_ID_RE = /^[0-9a-f]{8}$/;
@@ -90,19 +90,7 @@ export function assertClaudeCapabilities({ claudePath, env, cwd, run = defaultRu
     return version;
 }
 
-export function startManagedTask({
-    claudePath,
-    env,
-    cwd,
-    name,
-    model,
-    settingsPath,
-    prompt,
-    resumeSessionId = null,
-    run = defaultRun,
-    timeout = 45000,
-}) {
-    assertClaudePath(claudePath);
+function startArgs({ name, model, settingsPath, prompt, resumeSessionId }) {
     if (typeof name !== 'string' || name.length === 0) fail('TASK_NAME_INVALID');
     if (typeof model !== 'string' || model.length === 0) fail('MODEL_INVALID');
     if (typeof settingsPath !== 'string' || !path.isAbsolute(settingsPath)) {
@@ -122,6 +110,23 @@ export function startManagedTask({
         args.push('--resume', resumeSessionId);
     }
     if (typeof prompt === 'string' && prompt.length > 0) args.push(prompt);
+    return args;
+}
+
+export function startManagedTask({
+    claudePath,
+    env,
+    cwd,
+    name,
+    model,
+    settingsPath,
+    prompt,
+    resumeSessionId = null,
+    run = defaultRun,
+    timeout = 45000,
+}) {
+    assertClaudePath(claudePath);
+    const args = startArgs({ name, model, settingsPath, prompt, resumeSessionId });
     const result = run(claudePath, args, { env, cwd, timeout });
     if (result.status !== 0) {
         const error = new Error('BACKGROUND_START_FAILED');
@@ -131,6 +136,119 @@ export function startManagedTask({
         throw error;
     }
     return { ...parseBackgroundStart(result.stdout), stdout: result.stdout, stderr: result.stderr };
+}
+
+// Async start for the relay/service event loop. The synchronous variant above
+// stays for the CLI, where blocking the process is acceptable.
+export function startManagedTaskAsync({
+    claudePath,
+    env,
+    cwd,
+    name,
+    model,
+    settingsPath,
+    prompt,
+    resumeSessionId = null,
+    timeout = 45000,
+    spawnImpl = spawn,
+}) {
+    assertClaudePath(claudePath);
+    const args = startArgs({ name, model, settingsPath, prompt, resumeSessionId });
+    return new Promise((resolve, reject) => {
+        const child = spawnImpl(claudePath, args, {
+            env, cwd, stdio: ['ignore', 'pipe', 'pipe'],
+        });
+        let stdout = '';
+        let stderr = '';
+        let settled = false;
+        const finish = (error) => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            if (error) reject(error);
+            else resolve({ ...parseBackgroundStart(stdout), stdout, stderr });
+        };
+        const timer = setTimeout(() => {
+            child.kill('SIGKILL');
+            const error = new Error('BACKGROUND_START_FAILED');
+            error.code = 'BACKGROUND_START_FAILED';
+            finish(error);
+        }, timeout);
+        child.stdout?.on('data', (chunk) => {
+            if (stdout.length < 1024 * 1024) stdout += chunk;
+        });
+        child.stderr?.on('data', (chunk) => {
+            if (stderr.length < 1024 * 1024) stderr += chunk;
+        });
+        child.on('error', (cause) => {
+            const error = new Error('BACKGROUND_START_FAILED');
+            error.code = 'BACKGROUND_START_FAILED';
+            error.cause = cause;
+            finish(error);
+        });
+        child.on('close', (code) => {
+            if (code !== 0) {
+                const error = new Error('BACKGROUND_START_FAILED');
+                error.code = 'BACKGROUND_START_FAILED';
+                error.stdout = stdout;
+                error.stderr = stderr;
+                finish(error);
+                return;
+            }
+            try {
+                finish(null);
+            } catch (error) {
+                finish(error);
+            }
+        });
+    });
+}
+
+export function stopManagedTaskAsync({
+    claudePath,
+    env,
+    cwd,
+    shortId,
+    timeout = 15000,
+    spawnImpl = spawn,
+}) {
+    assertClaudePath(claudePath);
+    if (typeof shortId !== 'string' || !SHORT_ID_RE.test(shortId)) {
+        fail('SHORT_ID_INVALID');
+    }
+    return new Promise((resolve, reject) => {
+        const child = spawnImpl(claudePath, ['stop', shortId], {
+            env, cwd, stdio: ['ignore', 'pipe', 'pipe'],
+        });
+        let settled = false;
+        const finish = (error) => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            if (error) reject(error);
+            else resolve();
+        };
+        const timer = setTimeout(() => {
+            child.kill('SIGKILL');
+            const error = new Error('STOP_FAILED');
+            error.code = 'STOP_FAILED';
+            finish(error);
+        }, timeout);
+        child.on('error', () => {
+            const error = new Error('STOP_FAILED');
+            error.code = 'STOP_FAILED';
+            finish(error);
+        });
+        child.on('close', (code) => {
+            if (code !== 0) {
+                const error = new Error('STOP_FAILED');
+                error.code = 'STOP_FAILED';
+                finish(error);
+                return;
+            }
+            finish(null);
+        });
+    });
 }
 
 export function listBackgroundAgents({ claudePath, env, cwd, run = defaultRun }) {
