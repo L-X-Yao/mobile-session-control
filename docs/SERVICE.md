@@ -121,6 +121,24 @@ in memory: `maxClosedSessions` controls how many closed sessions survive. The
 phone's History screen uses these endpoints; it never exposes worker or client
 tokens.
 
+## Task routing
+
+`msc start` accepts optional per-task routing without changing the profile
+endpoint or key:
+
+```sh
+node packages/cli/src/managed/cli.mjs start \
+  --profiles /absolute/private/profiles.json --profile deepseek \
+  --alias deepseek-flash --subagent-model deepseek-flash --context-suffix '[1m]'
+```
+
+`--alias` is the task-level model alias/ID; it is mutually exclusive with
+`--model`. `--subagent-model` sets `CLAUDE_CODE_SUBAGENT_MODEL` only for this
+task. `--context-suffix` appends one bracket suffix such as `[1m]`; an existing
+different suffix is rejected rather than rewritten. Model IDs and suffixes are
+validated before Claude is started; the routing record is stored with the task
+root for audit. Omitted options preserve the profile default.
+
 ## Audit export
 
 The computer-side CLI can export managed task, group and host-event audit data
