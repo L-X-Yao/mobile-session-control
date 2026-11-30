@@ -33,9 +33,10 @@ internal class MscStore(context: Context) {
         EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM,
     )
     // EncryptedSharedPreferences editors are atomic individually, but the
-    // server list and token maps are read-modify-write values. One process-wide
-    // lock keeps a renewal from writing a stale list over a concurrent removal.
-    private val lock = Any()
+    // server list and token maps are read-modify-write values. The lock is
+    // shared by every MscStore instance in the process (ViewModel, push
+    // service), so a renewal cannot write a stale array over a removal.
+    private val lock = PROCESS_LOCK
 
     init {
         synchronized(lock) { migrateLegacy() }
@@ -57,6 +58,10 @@ internal class MscStore(context: Context) {
         records().filter { it.removed }.map {
             ServerConfig(id = it.id, label = it.label, baseUrl = it.baseUrl)
         }
+    }
+
+    fun isRemoved(serverId: String): Boolean = synchronized(lock) {
+        records().firstOrNull { it.id == serverId }?.removed == true
     }
 
     fun activeServerId(): String? = synchronized(lock) {
@@ -136,6 +141,10 @@ internal class MscStore(context: Context) {
     }
 
     fun purgeRemovedServer(id: String) = synchronized(lock) {
+        // A late unregister must not delete a server that was re-added with the
+        // same id (same base URL) in the meantime.
+        val record = records().firstOrNull { it.id == id } ?: return@synchronized
+        if (!record.removed) return@synchronized
         saveRecords(records().filterNot { it.id == id })
         saveSessionStamps(sessionStamps().filterKeys { !it.startsWith("$id:") })
         if (prefs.getString(KEY_ACTIVE, null) == id) {
@@ -354,6 +363,7 @@ internal class MscStore(context: Context) {
     )
 
     private companion object {
+        val PROCESS_LOCK = Any()
         const val KEY_SERVERS = "servers_v2"
         const val KEY_ACTIVE = "active_server_id"
         const val KEY_BASE = "base_url"

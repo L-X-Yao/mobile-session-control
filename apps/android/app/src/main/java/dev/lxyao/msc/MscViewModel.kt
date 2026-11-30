@@ -63,6 +63,9 @@ class MscViewModel(application: Application) : AndroidViewModel(application) {
     private val chatGeneration = RequestGeneration()
     private val historyGeneration = RequestGeneration()
     private val keepers = mutableMapOf<String, TokenKeeper>()
+    // Generation bumps and the guarded state write share this lock, so a
+    // check-then-act cannot interleave with a server/chat switch.
+    private val stateLock = Any()
 
     init {
         retryPendingRemovals()
@@ -100,7 +103,7 @@ class MscViewModel(application: Application) : AndroidViewModel(application) {
                     ttlMs = issued.ttlMs,
                     issuedAtMs = System.currentTimeMillis(),
                 )
-                serverGeneration.bump()
+                bumpGeneration(serverGeneration)
                 _state.update {
                     it.copy(
                         busy = false,
@@ -150,8 +153,7 @@ class MscViewModel(application: Application) : AndroidViewModel(application) {
                 val inbox = client.inbox(server.baseUrl, token).map {
                     it.copy(serverId = server.id, serverLabel = server.label)
                 }
-                if (!serverGeneration.isCurrent(generation)) return@launch
-                _state.update {
+                updateIfCurrent(serverGeneration, generation) {
                     it.copy(
                         busy = false,
                         providers = catalog.providers,
@@ -165,15 +167,16 @@ class MscViewModel(application: Application) : AndroidViewModel(application) {
                     )
                 }
             } catch (error: Exception) {
-                if (!serverGeneration.isCurrent(generation)) return@launch
-                _state.update { it.copy(busy = false, error = error.message, status = "加载失败") }
+                updateIfCurrent(serverGeneration, generation) {
+                    it.copy(busy = false, error = error.message, status = "加载失败")
+                }
             }
         }
     }
 
     fun switchServer(id: String) {
         val server = store.server(id) ?: return
-        serverGeneration.bump()
+        bumpGeneration(serverGeneration)
         store.setActiveServer(id)
         _state.update {
             it.copy(
@@ -218,7 +221,7 @@ class MscViewModel(application: Application) : AndroidViewModel(application) {
 
     fun removeServer(id: String) {
         val removed = store.server(id) ?: return
-        serverGeneration.bump()
+        bumpGeneration(serverGeneration)
         store.removeServer(id)
         val active = store.activeServer()
         _state.update {
@@ -256,17 +259,17 @@ class MscViewModel(application: Application) : AndroidViewModel(application) {
             // is gone, so a renewal can still authenticate the unregister.
             val token = tokens(server).deviceToken()
             if (token == null) {
-                store.purgeRemovedServer(server.id)
+                // Without a credential the relay would reject the delete; keep
+                // the tombstone instead of pretending the endpoint is gone.
                 return@launch
             }
             try {
+                if (!store.isRemoved(server.id)) return@launch
                 client.unregisterPush(server.baseUrl, token, endpoint)
                 store.purgeRemovedServer(server.id)
-            } catch (error: MscHttpException) {
-                if (error.status == 401 || error.status == 403) {
-                    store.purgeRemovedServer(server.id)
-                }
-                // Other statuses keep the tombstone for the next retry.
+            } catch (_: MscHttpException) {
+                // Authentication/expiry failures mean the relay did not delete
+                // the endpoint. Keep the tombstone for a later retry.
             } catch (_: Exception) {
                 // Offline: keep the tombstone and retry on the next start.
             }
@@ -303,24 +306,27 @@ class MscViewModel(application: Application) : AndroidViewModel(application) {
                     store.deviceStamp(server.id)?.ttlMs ?: 0L,
                     System.currentTimeMillis(),
                 )
-                if (!serverGeneration.isCurrent(generation)) return@launch
-                _state.update { it.copy(busy = false, status = "会话已创建") }
-                loadSessions()
-                openSession(
-                    SessionInfo(
-                        sessionId = sessionId,
-                        providerId = provider.id,
-                        providerLabel = provider.label,
-                        closed = false,
-                        pendingKind = null,
-                        eventCount = 0,
-                        serverId = server.id,
-                        serverLabel = server.label,
-                    ),
-                )
+                synchronized(stateLock) {
+                    if (!serverGeneration.isCurrent(generation)) return@launch
+                    _state.update { it.copy(busy = false, status = "会话已创建") }
+                    loadSessions()
+                    openSession(
+                        SessionInfo(
+                            sessionId = sessionId,
+                            providerId = provider.id,
+                            providerLabel = provider.label,
+                            closed = false,
+                            pendingKind = null,
+                            eventCount = 0,
+                            serverId = server.id,
+                            serverLabel = server.label,
+                        ),
+                    )
+                }
             } catch (error: Exception) {
-                if (!serverGeneration.isCurrent(generation)) return@launch
-                _state.update { it.copy(busy = false, error = error.message, status = "创建失败") }
+                updateIfCurrent(serverGeneration, generation) {
+                    it.copy(busy = false, error = error.message, status = "创建失败")
+                }
             }
         }
     }
@@ -353,21 +359,23 @@ class MscViewModel(application: Application) : AndroidViewModel(application) {
                     val issued = client.mintClientToken(
                         server.baseUrl, device, session.sessionId,
                     )
-                    if (!serverGeneration.isCurrent(generation) || store.server(server.id) == null) {
-                        return@launch
+                    synchronized(stateLock) {
+                        if (!serverGeneration.isCurrent(generation)
+                            || store.server(server.id) == null) {
+                            return@launch
+                        }
+                        store.saveSessionToken(
+                            server.id,
+                            session.sessionId,
+                            issued.token,
+                            issued.ttlMs,
+                            System.currentTimeMillis(),
+                        )
+                        _state.update { it.copy(busy = false) }
+                        openReadySession(server, session)
                     }
-                    store.saveSessionToken(
-                        server.id,
-                        session.sessionId,
-                        issued.token,
-                        issued.ttlMs,
-                        System.currentTimeMillis(),
-                    )
-                    _state.update { it.copy(busy = false) }
-                    openReadySession(server, session)
                 } catch (error: Exception) {
-                    if (!serverGeneration.isCurrent(generation)) return@launch
-                    _state.update {
+                    updateIfCurrent(serverGeneration, generation) {
                         it.copy(busy = false, error = error.message, status = "打开失败")
                     }
                 }
@@ -379,7 +387,7 @@ class MscViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun openReadySession(server: ServerConfig, session: SessionInfo) {
         pollJob?.cancel()
-        chatGeneration.bump()
+        bumpGeneration(chatGeneration)
         _state.update {
             it.copy(
                 screen = Screen.Chat,
@@ -402,17 +410,19 @@ class MscViewModel(application: Application) : AndroidViewModel(application) {
             try {
                 val token = ensureSessionToken(server, sessionId)
                 if (token == null) {
-                    _state.update {
-                        it.copy(status = "token 失效，请重新配对", error = "token 失效，请重新配对")
+                    updateIfCurrent(chatGeneration, generation) { current ->
+                        if (current.active?.sessionId == sessionId) {
+                            current.copy(
+                                status = "token 失效，请重新配对",
+                                error = "token 失效，请重新配对",
+                            )
+                        } else {
+                            current
+                        }
                     }
                     return
                 }
                 val events = client.events(base, token, sessionId, lastSeq)
-                if (!chatGeneration.isCurrent(generation)
-                    || _state.value.chatServer?.id != server.id
-                    || _state.value.active?.sessionId != sessionId) {
-                    return
-                }
                 if (events.isNotEmpty()) {
                     lastSeq = maxOf(lastSeq, events.maxOf { it.seq })
                     val status = when (val last = events.lastOrNull()) {
@@ -440,32 +450,55 @@ class MscViewModel(application: Application) : AndroidViewModel(application) {
                         it.type == "request-status" &&
                             it.status in setOf("decided", "consumed", "expired", "revoked")
                     }.mapNotNull { it.requestId }
-                    _state.update {
-                        it.copy(
-                            events = it.events + events,
-                            status = status,
-                            decidedRequests = it.decidedRequests + resolved,
-                            active = if (control != null) {
-                                it.active?.copy(
-                                    controlOwner = control.owner,
-                                    controlRevision = control.revision
-                                        ?: (it.active?.controlRevision ?: 1L),
-                                    localPresent = control.localPresent ?: false,
-                                )
-                            } else {
-                                it.active
-                            },
-                        )
+                    updateIfCurrent(chatGeneration, generation) { current ->
+                        if (current.chatServer?.id != server.id
+                            || current.active?.sessionId != sessionId) {
+                            current
+                        } else {
+                            current.copy(
+                                events = current.events + events,
+                                status = status,
+                                decidedRequests = current.decidedRequests + resolved,
+                                active = if (control != null) {
+                                    current.active?.copy(
+                                        controlOwner = control.owner,
+                                        controlRevision = control.revision
+                                            ?: (current.active?.controlRevision ?: 1L),
+                                        localPresent = control.localPresent ?: false,
+                                    )
+                                } else {
+                                    current.active
+                                },
+                            )
+                        }
                     }
                 }
             } catch (error: MscHttpException) {
                 if (error.status == 401 || error.status == 403) {
-                    _state.update { it.copy(status = "token 失效，请重新配对", error = error.message) }
+                    updateIfCurrent(chatGeneration, generation) { current ->
+                        if (current.active?.sessionId == sessionId) {
+                            current.copy(status = "token 失效，请重新配对", error = error.message)
+                        } else {
+                            current
+                        }
+                    }
                     return
                 }
-                _state.update { it.copy(status = "连接失败：${error.message}") }
+                updateIfCurrent(chatGeneration, generation) { current ->
+                    if (current.active?.sessionId == sessionId) {
+                        current.copy(status = "连接失败：${error.message}")
+                    } else {
+                        current
+                    }
+                }
             } catch (error: Exception) {
-                _state.update { it.copy(status = "连接失败：${error.message}") }
+                updateIfCurrent(chatGeneration, generation) { current ->
+                    if (current.active?.sessionId == sessionId) {
+                        current.copy(status = "连接失败：${error.message}")
+                    } else {
+                        current
+                    }
+                }
             }
             delay(700)
         }
@@ -474,7 +507,7 @@ class MscViewModel(application: Application) : AndroidViewModel(application) {
     fun backToSessions() {
         pollJob?.cancel()
         pollJob = null
-        chatGeneration.bump()
+        bumpGeneration(chatGeneration)
         _state.update {
             it.copy(
                 screen = Screen.Sessions,
@@ -506,21 +539,35 @@ class MscViewModel(application: Application) : AndroidViewModel(application) {
         val base = server.baseUrl
         val query = _state.value.historyQuery.trim()
         val generation = serverGeneration.current()
-        val request = historyGeneration.bump()
+        val request = bumpGeneration(historyGeneration)
         _state.update { it.copy(historyLoading = true, error = null) }
         viewModelScope.launch(Dispatchers.IO) {
             try {
                 val token = tokens(server).deviceToken()
                     ?: throw IllegalStateException("token 失效，请重新配对")
                 val items = client.history(base, token, query)
-                if (!serverGeneration.isCurrent(generation) || !historyGeneration.isCurrent(request)) return@launch
-                _state.update {
-                    it.copy(historyLoading = false, historyItems = items, status = "历史 ${items.size} 条")
+                updateIfCurrent(serverGeneration, generation) {
+                    if (!historyGeneration.isCurrent(request)) {
+                        it
+                    } else {
+                        it.copy(
+                            historyLoading = false,
+                            historyItems = items,
+                            status = "历史 ${items.size} 条",
+                        )
+                    }
                 }
             } catch (error: Exception) {
-                if (!serverGeneration.isCurrent(generation) || !historyGeneration.isCurrent(request)) return@launch
-                _state.update {
-                    it.copy(historyLoading = false, error = error.message, status = "历史加载失败")
+                updateIfCurrent(serverGeneration, generation) {
+                    if (!historyGeneration.isCurrent(request)) {
+                        it
+                    } else {
+                        it.copy(
+                            historyLoading = false,
+                            error = error.message,
+                            status = "历史加载失败",
+                        )
+                    }
                 }
             }
         }
@@ -530,24 +577,32 @@ class MscViewModel(application: Application) : AndroidViewModel(application) {
         val server = _state.value.activeServer ?: return
         val base = server.baseUrl
         val generation = serverGeneration.current()
-        val request = historyGeneration.bump()
+        val request = bumpGeneration(historyGeneration)
         _state.update { it.copy(historyLoading = true, error = null) }
         viewModelScope.launch(Dispatchers.IO) {
             try {
                 val token = tokens(server).deviceToken()
                     ?: throw IllegalStateException("token 失效，请重新配对")
                 val detail = client.historyDetail(base, token, item.sessionId)
-                if (!serverGeneration.isCurrent(generation) || !historyGeneration.isCurrent(request)) return@launch
-                _state.update {
-                    it.copy(
-                        screen = Screen.HistoryDetail,
-                        historyDetail = detail,
-                        historyLoading = false,
-                    )
+                updateIfCurrent(serverGeneration, generation) {
+                    if (!historyGeneration.isCurrent(request)) {
+                        it
+                    } else {
+                        it.copy(
+                            screen = Screen.HistoryDetail,
+                            historyDetail = detail,
+                            historyLoading = false,
+                        )
+                    }
                 }
             } catch (error: Exception) {
-                if (!serverGeneration.isCurrent(generation) || !historyGeneration.isCurrent(request)) return@launch
-                _state.update { it.copy(historyLoading = false, error = error.message) }
+                updateIfCurrent(serverGeneration, generation) {
+                    if (!historyGeneration.isCurrent(request)) {
+                        it
+                    } else {
+                        it.copy(historyLoading = false, error = error.message)
+                    }
+                }
             }
         }
     }
@@ -704,6 +759,19 @@ class MscViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    private fun bumpGeneration(generation: RequestGeneration): Int =
+        synchronized(stateLock) { generation.bump() }
+
+    private fun updateIfCurrent(
+        generation: RequestGeneration,
+        snapshot: Int,
+        transform: (UiState) -> UiState,
+    ) {
+        synchronized(stateLock) {
+            if (generation.isCurrent(snapshot)) _state.update(transform)
+        }
+    }
+
     private fun ensureSessionToken(server: ServerConfig, sessionId: String): String? {
         val keeper = tokens(server)
         keeper.sessionToken(sessionId)?.let { return it }
@@ -731,5 +799,11 @@ class MscViewModel(application: Application) : AndroidViewModel(application) {
 }
 
 private fun MutableStateFlow<UiState>.update(transform: (UiState) -> UiState) {
-    value = transform(value)
+    // Compare-and-set, not read/write: an unrelated UI update racing a guarded
+    // response must not be lost.
+    while (true) {
+        val current = value
+        val next = transform(current)
+        if (compareAndSet(current, next)) return
+    }
 }
