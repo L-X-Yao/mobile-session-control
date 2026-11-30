@@ -29,7 +29,7 @@ tools; do not infer it from a display name.
 | 4. Verify | `npm test`; `npm run precommit` requires the index to match the working tree, checks staged paths and blobs, then runs the suite | Test counts |
 | 5. Review | Independent review when triggered; pin the review packet | Review packet |
 | 6. Approve | Explicit user approval for commit, deployment or real action | User message |
-| 7. Close out | Clean tree, update `.local/CONTEXT-HANDOFF.md`, record HEAD | `git status` |
+| 7. Close out | Clean tree, remove temporary review worktrees, update `.local/CONTEXT-HANDOFF.md`, record HEAD | `git status`, `git worktree list` |
 
 Development `DEVELOPMENT_PASS` is not a real-phone, provider, product or
 production GO. Missing observations stay `NO_DATA`; failed safety or behavioral
@@ -67,6 +67,22 @@ The packet cannot know which observations are missing. The reviewer must state
 
 If the implementer changes the patch after review, regenerate the packet and
 request a re-review. Reviewing an older `HEAD` does not cover newer changes.
+
+## Review worktrees
+
+A review pinned to a commit may use a temporary detached worktree so the review
+does not depend on the implementer's working tree. Temporary review worktrees
+are not evidence and must not accumulate.
+
+- Create one worktree per reviewed commit, outside the repository, named
+  `msc-review-<batch>-<shortsha>`.
+- Remove it after posting the review. Do not retain it for possible reuse;
+  recreate it from the committed SHA when needed. Removal of a clean, merged
+  review worktree is routine cleanup: do it without asking the user.
+- Before removal, confirm the worktree is clean and its `HEAD` is reachable from
+  `main`; remove it with `git worktree remove`, then run `git worktree prune`.
+- The implementer checks `git worktree list` at close-out and removes any
+  leftover review worktree that is clean and merged.
 
 ## Severity and resolution
 
