@@ -4,6 +4,9 @@ package dev.lxyao.msc
 // Server switching, opening a chat and starting a history load each own an
 // independent counter.
 internal class RequestGeneration {
+    // Main thread bumps; IO coroutines read. Volatile supplies the
+    // happens-before edge so a late response cannot miss a newer bump.
+    @Volatile
     private var value = 0
 
     fun bump(): Int {
