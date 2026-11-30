@@ -53,6 +53,7 @@ inside the config are rejected. Required and optional fields:
 | `persistDelayMs` | no | Debounce for event-driven snapshot writes, 0-5000 ms, default 250; `0` writes synchronously and `close()` always flushes |
 | `pushPerTaskIntervalMs` | no | Minimum interval between approval pushes for one task, 0-86400000 ms, default 60000; suppressed pushes remain in the inbox |
 | `pushQuietHours` | no | Local-time quiet window `{ startHour, endHour }`, both 0-23 and different; pushes are suppressed inside it, cards remain in the inbox |
+| `pushEndpointTtlMs` | no | Push endpoint registration lifetime, 0-31536000000 ms, default 30 days. Expired endpoints are pruned at startup, on registration and before a push, so a device that can no longer authenticate cannot keep an endpoint forever |
 | `pricing` | no | Model-to-price table for transcript token estimates: `{ "<model>": { "inputPerMTok", "outputPerMTok", "cacheReadPerMTok", "cacheWritePerMTok" } }`, USD per million tokens. Omit for no cost estimate; unknown models are reported as unpriced |
 
 The state snapshot contains session tokens and message/event content. When

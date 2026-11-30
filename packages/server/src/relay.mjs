@@ -444,6 +444,7 @@ export async function createRelay({
     onGroupParentPending = null,
     pushQuietHours = null,
     pushPerTaskIntervalMs = 0,
+    pushEndpointTtlMs = 30 * 24 * 60 * 60 * 1000,
     pricing = null,
     rateLimit = 0,
     rateLimitWindowMs = 1000,
@@ -491,6 +492,10 @@ export async function createRelay({
     }
     if (!Number.isSafeInteger(pushPerTaskIntervalMs) || pushPerTaskIntervalMs < 0) {
         throw new Error('INVALID_PUSH_INTERVAL');
+    }
+    if (!Number.isSafeInteger(pushEndpointTtlMs) || pushEndpointTtlMs < 0
+        || pushEndpointTtlMs > 365 * 24 * 60 * 60 * 1000) {
+        throw new Error('INVALID_PUSH_ENDPOINT_TTL');
     }
     const priceTable = normalizePricing(pricing);
     if (!Number.isInteger(rateLimit) || rateLimit < 0) throw new Error('INVALID_RATE_LIMIT');
@@ -597,10 +602,30 @@ export async function createRelay({
     });
     const rateBuckets = new Map();
     let pairingConsumed = Boolean(state?.pairingConsumed);
-    const pushEndpoints = new Set(
-        Array.isArray(state?.pushEndpoints)
-            ? state.pushEndpoints.filter(validPushEndpoint) : [],
-    );
+    // endpoint -> last registration time. Older snapshots stored a plain
+    // string array; treat those as registered at startup so they age out.
+    const pushEndpoints = new Map();
+    for (const entry of Array.isArray(state?.pushEndpoints) ? state.pushEndpoints : []) {
+        if (typeof entry === 'string' && validPushEndpoint(entry)) {
+            pushEndpoints.set(entry, startedAt);
+        } else if (entry && typeof entry === 'object' && validPushEndpoint(entry.endpoint)
+            && Number.isFinite(entry.at)) {
+            pushEndpoints.set(entry.endpoint, entry.at);
+        }
+    }
+
+    function prunePushEndpoints(now = Date.now()) {
+        if (pushEndpointTtlMs <= 0) return false;
+        let changed = false;
+        for (const [endpoint, at] of pushEndpoints) {
+            if (now - at > pushEndpointTtlMs) {
+                pushEndpoints.delete(endpoint);
+                changed = true;
+            }
+        }
+        return changed;
+    }
+    prunePushEndpoints(startedAt);
     tokens.set(pair, { role: 'pair', issuedAt: pairIssuedAt });
     tokens.set(manager, { role: 'manager', issuedAt: managerIssuedAt });
 
@@ -704,7 +729,9 @@ export async function createRelay({
             managerToken: manager,
             pairIssuedAt,
             managerIssuedAt,
-            pushEndpoints: [...pushEndpoints],
+            pushEndpoints: [...pushEndpoints.entries()].map(([endpoint, at]) => ({
+                endpoint, at,
+            })),
             sessions: [...sessions.values()].map(serializeSession),
             hooks: hookStore.serialize(),
             groups: groupStore.serialize(),
@@ -765,6 +792,7 @@ export async function createRelay({
     const lastPushBySession = new Map();
 
     function notifyPush(payload) {
+        if (prunePushEndpoints()) schedulePersist();
         if (pushEndpoints.size === 0) return;
         // Quiet hours and the per-task floor suppress pushes only; the card
         // stays in the inbox and is visible on the next refresh.
@@ -779,7 +807,7 @@ export async function createRelay({
             }
         }
         const body = JSON.stringify(payload);
-        for (const endpoint of pushEndpoints) {
+        for (const endpoint of pushEndpoints.keys()) {
             void resolveSafePushEndpoint(endpoint).then((safe) => {
                 if (!safe) return;
                 return fetch(endpoint, {
@@ -955,7 +983,7 @@ export async function createRelay({
                 }])),
                 tokens: new Map(tokens),
                 rateBuckets: new Map(rateBuckets),
-                pushEndpoints: new Set(pushEndpoints),
+                pushEndpoints: new Map(pushEndpoints),
                 hooks: hookStore.serialize(),
                 pair,
                 pairIssuedAt,
@@ -1004,7 +1032,9 @@ export async function createRelay({
                 for (const [token, entry] of previous.tokens) tokens.set(token, entry);
                 for (const [key, entry] of previous.rateBuckets) rateBuckets.set(key, entry);
                 pushEndpoints.clear();
-                for (const endpoint of previous.pushEndpoints) pushEndpoints.add(endpoint);
+                for (const [endpoint, at] of previous.pushEndpoints) {
+                    pushEndpoints.set(endpoint, at);
+                }
                 hookStore.load(previous.hooks);
                 pair = previous.pair;
                 pairIssuedAt = previous.pairIssuedAt;
@@ -1032,11 +1062,12 @@ export async function createRelay({
                 sendJson(res, 400, { error: 'invalid_push_endpoint' });
                 return;
             }
+            prunePushEndpoints();
             if (!pushEndpoints.has(body.endpoint) && pushEndpoints.size >= 8) {
                 sendJson(res, 409, { error: 'push_endpoint_limit' });
                 return;
             }
-            pushEndpoints.add(body.endpoint);
+            pushEndpoints.set(body.endpoint, Date.now());
             persist();
             sendJson(res, 201, { ok: true });
             return;

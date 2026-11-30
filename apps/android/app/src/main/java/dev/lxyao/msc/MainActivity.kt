@@ -32,6 +32,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
@@ -123,7 +124,7 @@ class MainActivity : FragmentActivity() {
 private fun BiometricGate(content: @Composable () -> Unit) {
     val context = LocalContext.current
     val activity = context as? FragmentActivity
-    val hasToken = remember { MscStore(context).deviceToken != null }
+    val hasToken = remember { MscStore(context).activeServer() != null }
     var unlocked by remember { mutableStateOf(!hasToken) }
     var message by remember { mutableStateOf<String?>(null) }
 
@@ -209,10 +210,23 @@ private fun PairScreen(state: UiState, model: MscViewModel) {
         Text("Mobile Session Control", style = MaterialTheme.typography.headlineSmall)
         Spacer(Modifier.height(8.dp))
         Text(
-            "输入电脑端 relay URL 与一次性配对码",
+            if (state.servers.isEmpty()) {
+                "输入电脑端 relay URL 与一次性配对码"
+            } else {
+                "添加另一台电脑：标签、relay URL 与一次性配对码"
+            },
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
         Spacer(Modifier.height(24.dp))
+        OutlinedTextField(
+            value = state.pairLabel,
+            onValueChange = model::setPairLabel,
+            label = { Text("机器标签（可选）") },
+            placeholder = { Text("例如：工作站、笔记本") },
+            singleLine = true,
+            modifier = Modifier.fillMaxWidth(),
+        )
+        Spacer(Modifier.height(12.dp))
         OutlinedTextField(
             value = state.baseUrl,
             onValueChange = model::setBaseUrl,
@@ -247,6 +261,9 @@ private fun PairScreen(state: UiState, model: MscViewModel) {
                     .setOrientationLocked(false),
             )
         }) { Text("扫描二维码") }
+        if (state.servers.isNotEmpty()) {
+            TextButton(onClick = model::backToSessionsFromPair) { Text("返回会话") }
+        }
         state.error?.let {
             Spacer(Modifier.height(12.dp))
             Text(it, color = MaterialTheme.colorScheme.error)
@@ -259,6 +276,7 @@ private fun PairScreen(state: UiState, model: MscViewModel) {
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun SessionsScreen(state: UiState, model: MscViewModel) {
+    var managing by remember { mutableStateOf<ServerConfig?>(null) }
     val lifecycleOwner = LocalLifecycleOwner.current
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
@@ -272,6 +290,50 @@ private fun SessionsScreen(state: UiState, model: MscViewModel) {
             TopAppBar(
                 title = { Text("会话") },
                 actions = {
+                    var serverMenu by remember { mutableStateOf(false) }
+                    Box {
+                        TextButton(onClick = { serverMenu = true }) {
+                            Text(state.activeServer?.label ?: "服务器")
+                        }
+                        DropdownMenu(
+                            expanded = serverMenu,
+                            onDismissRequest = { serverMenu = false },
+                        ) {
+                            state.servers.forEach { server ->
+                                DropdownMenuItem(
+                                    text = {
+                                        Text(
+                                            if (server.id == state.activeServerId) {
+                                                "✓ ${server.label}"
+                                            } else {
+                                                server.label
+                                            },
+                                        )
+                                    },
+                                    onClick = {
+                                        serverMenu = false
+                                        model.switchServer(server.id)
+                                    },
+                                )
+                            }
+                            DropdownMenuItem(
+                                text = { Text("添加服务器") },
+                                onClick = {
+                                    serverMenu = false
+                                    model.openAddServer()
+                                },
+                            )
+                            state.activeServer?.let { active ->
+                                DropdownMenuItem(
+                                    text = { Text("管理当前服务器") },
+                                    onClick = {
+                                        serverMenu = false
+                                        managing = active
+                                    },
+                                )
+                            }
+                        }
+                    }
                     TextButton(onClick = model::openHistory) { Text("历史") }
                     TextButton(onClick = model::loadSessions) { Text("刷新") }
                 },
@@ -306,6 +368,40 @@ private fun SessionsScreen(state: UiState, model: MscViewModel) {
                 }
             }
         }
+    }
+    managing?.let { server ->
+        var label by remember(server.id) { mutableStateOf(server.label) }
+        AlertDialog(
+            onDismissRequest = { managing = null },
+            title = { Text("管理服务器") },
+            text = {
+                Column {
+                    Text(server.baseUrl, style = MaterialTheme.typography.bodySmall)
+                    Spacer(Modifier.height(8.dp))
+                    OutlinedTextField(
+                        value = label,
+                        onValueChange = { label = it },
+                        label = { Text("机器标签") },
+                        singleLine = true,
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    model.renameServer(server.id, label)
+                    managing = null
+                }) { Text("保存") }
+            },
+            dismissButton = {
+                Row {
+                    TextButton(onClick = {
+                        managing = null
+                        model.removeServer(server.id)
+                    }) { Text("移除") }
+                    TextButton(onClick = { managing = null }) { Text("取消") }
+                }
+            },
+        )
     }
 }
 
@@ -530,6 +626,9 @@ private fun InboxCard(item: InboxItem, onClick: () -> Unit) {
                     item.risk?.let { "${item.kind} · $it" } ?: item.kind,
                     style = MaterialTheme.typography.bodySmall,
                 )
+                item.serverLabel?.let {
+                    Text(it, style = MaterialTheme.typography.bodySmall)
+                }
                 if (item.groupId != null) {
                     Text(
                         "组 · ${item.childName ?: item.taskName} · "
@@ -562,7 +661,8 @@ private fun SessionCard(session: SessionInfo, state: UiState, model: MscViewMode
                     overflow = TextOverflow.Ellipsis,
                 )
                 Text(
-                    (session.profile ?: session.providerId) +
+                    (session.serverLabel?.let { "$it · " } ?: "") +
+                        (session.profile ?: session.providerId) +
                         (session.state?.let { " · $it" } ?: "") +
                         (session.controlOwner?.let { " · $it" } ?: "") +
                         (session.groupRole?.let { " · 组:$it" } ?: "") +
