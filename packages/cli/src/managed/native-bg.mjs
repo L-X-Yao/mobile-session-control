@@ -161,12 +161,12 @@ export function startManagedTaskAsync({
         let stdout = '';
         let stderr = '';
         let settled = false;
-        const finish = (error) => {
+        const finish = (error, result) => {
             if (settled) return;
             settled = true;
             clearTimeout(timer);
             if (error) reject(error);
-            else resolve({ ...parseBackgroundStart(stdout), stdout, stderr });
+            else resolve(result);
         };
         const timer = setTimeout(() => {
             child.kill('SIGKILL');
@@ -195,11 +195,14 @@ export function startManagedTaskAsync({
                 finish(error);
                 return;
             }
+            let result;
             try {
-                finish(null);
+                result = { ...parseBackgroundStart(stdout), stdout, stderr };
             } catch (error) {
                 finish(error);
+                return;
             }
+            finish(null, result);
         });
     });
 }

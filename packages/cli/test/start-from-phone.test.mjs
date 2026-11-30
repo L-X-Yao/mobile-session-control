@@ -216,6 +216,25 @@ test('async native start yields the event loop and stop uses the async path', as
     await stopManagedTaskAsync({
         claudePath: stopScript, env: {}, cwd: dir, shortId: 'abc12345',
     });
+
+    // A zero-exit child without a background line must reject, never leave the
+    // start promise pending.
+    const invalidScript = path.join(dir, 'claude-invalid');
+    fs.writeFileSync(invalidScript, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+    fs.chmodSync(invalidScript, 0o755);
+    const outcome = await Promise.race([
+        startManagedTaskAsync({
+            claudePath: invalidScript,
+            env: {},
+            cwd: dir,
+            name: 'demo',
+            model: 'm1-demo',
+            settingsPath: path.join(dir, 'settings.json'),
+            prompt: 'hello',
+        }).then(() => 'resolved', (error) => error.code),
+        new Promise((resolve) => setTimeout(() => resolve('pending'), 500)),
+    ]);
+    assert.equal(outcome, 'BACKGROUND_START_INVALID');
 });
 
 test('a phone-started task root is usable by the computer CLI stop path', async (t) => {

@@ -510,6 +510,8 @@ export async function runService(config) {
                     projectId: record.projectId,
                     reason: record.reason || null,
                     goalLength: record.goalLength ?? null,
+                    shortId: record.shortId || null,
+                    stopped: record.stopped ?? null,
                 },
             });
         };
