@@ -12,7 +12,7 @@ import kotlinx.coroutines.launch
 import org.json.JSONArray
 import org.json.JSONObject
 
-enum class Screen { Pair, Sessions, Chat }
+enum class Screen { Pair, Sessions, Chat, History, HistoryDetail }
 
 data class UiState(
     val screen: Screen = Screen.Pair,
@@ -30,6 +30,10 @@ data class UiState(
     val events: List<MscEvent> = emptyList(),
     val questionSelections: Map<String, Set<String>> = emptyMap(),
     val decidedRequests: Set<String> = emptySet(),
+    val historyQuery: String = "",
+    val historyItems: List<HistoryItem> = emptyList(),
+    val historyDetail: HistoryDetail? = null,
+    val historyLoading: Boolean = false,
 )
 
 class MscViewModel(application: Application) : AndroidViewModel(application) {
@@ -303,6 +307,71 @@ class MscViewModel(application: Application) : AndroidViewModel(application) {
         pollJob?.cancel()
         pollJob = null
         _state.update { it.copy(screen = Screen.Sessions, active = null, events = emptyList()) }
+        loadSessions()
+    }
+
+    fun setHistoryQuery(value: String) = _state.update { it.copy(historyQuery = value) }
+
+    fun openHistory() {
+        _state.update {
+            it.copy(
+                screen = Screen.History,
+                historyDetail = null,
+                historyQuery = "",
+                historyItems = emptyList(),
+                error = null,
+            )
+        }
+        searchHistory()
+    }
+
+    fun searchHistory() {
+        val base = store.baseUrl ?: return
+        val query = _state.value.historyQuery.trim()
+        _state.update { it.copy(historyLoading = true, error = null) }
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val token = tokens(base).deviceToken()
+                    ?: throw IllegalStateException("token 失效，请重新配对")
+                val items = client.history(base, token, query)
+                _state.update {
+                    it.copy(historyLoading = false, historyItems = items, status = "历史 ${items.size} 条")
+                }
+            } catch (error: Exception) {
+                _state.update {
+                    it.copy(historyLoading = false, error = error.message, status = "历史加载失败")
+                }
+            }
+        }
+    }
+
+    fun openHistoryItem(item: HistoryItem) {
+        val base = store.baseUrl ?: return
+        _state.update { it.copy(historyLoading = true, error = null) }
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val token = tokens(base).deviceToken()
+                    ?: throw IllegalStateException("token 失效，请重新配对")
+                val detail = client.historyDetail(base, token, item.sessionId)
+                _state.update {
+                    it.copy(
+                        screen = Screen.HistoryDetail,
+                        historyDetail = detail,
+                        historyLoading = false,
+                    )
+                }
+            } catch (error: Exception) {
+                _state.update { it.copy(historyLoading = false, error = error.message) }
+            }
+        }
+    }
+
+    fun backToHistory() {
+        _state.update { it.copy(screen = Screen.History, historyDetail = null) }
+    }
+
+    fun backFromHistory() {
+        _state.update { it.copy(screen = Screen.Sessions, historyDetail = null) }
         loadSessions()
     }
 

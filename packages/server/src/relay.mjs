@@ -132,6 +132,81 @@ function validQuestions(questions) {
     return true;
 }
 
+const MAX_USAGE_TOKENS = 1_000_000_000_000;
+const MAX_HISTORY_QUERY_CHARS = 128;
+const MAX_HISTORY_ITEMS = 100;
+const MAX_HISTORY_MATCHES = 5;
+const MAX_HISTORY_SCAN_SESSIONS = 200;
+const MAX_HISTORY_SCAN_RECORDS = 2000;
+const MAX_HISTORY_DETAIL_RECORDS = 200;
+const MAX_HISTORY_TEXT_CHARS = 2000;
+const USAGE_FIELDS = [
+    'inputTokens', 'outputTokens', 'cacheReadInputTokens', 'cacheCreationInputTokens',
+];
+
+function validUsage(usage) {
+    if (!usage || typeof usage !== 'object' || Array.isArray(usage)) return false;
+    const keys = Object.keys(usage);
+    if (keys.length === 0 || keys.length > USAGE_FIELDS.length) return false;
+    for (const key of keys) {
+        if (!USAGE_FIELDS.includes(key)) return false;
+        if (!Number.isSafeInteger(usage[key]) || usage[key] < 0
+            || usage[key] > MAX_USAGE_TOKENS) return false;
+    }
+    return true;
+}
+
+function emptyUsage() {
+    return {
+        inputTokens: 0,
+        outputTokens: 0,
+        cacheReadInputTokens: 0,
+        cacheCreationInputTokens: 0,
+        calls: 0,
+    };
+}
+
+function addUsage(target, usage) {
+    for (const field of USAGE_FIELDS) target[field] += usage[field] || 0;
+    target.calls += 1;
+    return target;
+}
+
+function usageCost(usage, price) {
+    const perMillion = (usage.inputTokens || 0) * (price.inputPerMTok || 0)
+        + (usage.outputTokens || 0) * (price.outputPerMTok || 0)
+        + (usage.cacheReadInputTokens || 0) * (price.cacheReadPerMTok || 0)
+        + (usage.cacheCreationInputTokens || 0) * (price.cacheWritePerMTok || 0);
+    return perMillion / 1_000_000;
+}
+
+function normalizePricing(pricing) {
+    if (pricing === null || pricing === undefined) return null;
+    if (typeof pricing !== 'object' || Array.isArray(pricing)) throw new Error('INVALID_PRICING');
+    const normalized = Object.create(null);
+    for (const [model, price] of Object.entries(pricing)) {
+        if (!isText(model, 128) || !price || typeof price !== 'object'
+            || Array.isArray(price)) {
+            throw new Error('INVALID_PRICING');
+        }
+        const entry = {};
+        let any = false;
+        for (const field of ['inputPerMTok', 'outputPerMTok',
+            'cacheReadPerMTok', 'cacheWritePerMTok']) {
+            if (price[field] === undefined) continue;
+            if (typeof price[field] !== 'number' || !Number.isFinite(price[field])
+                || price[field] < 0 || price[field] > 1_000_000) {
+                throw new Error('INVALID_PRICING');
+            }
+            entry[field] = price[field];
+            any = true;
+        }
+        if (!any) throw new Error('INVALID_PRICING');
+        normalized[model] = entry;
+    }
+    return normalized;
+}
+
 function validateEvent(body) {
     if (!body || typeof body !== 'object' || Array.isArray(body)) return 'event_required';
     if (!EVENT_TYPES.has(body.type)) return 'invalid_event_type';
@@ -163,12 +238,20 @@ function validateEvent(body) {
             || body.content.length > 100000) {
             return 'invalid_event_content';
         }
+        if (body.model !== undefined && !isText(body.model, 128)) return 'invalid_event_model';
+        if (body.usage !== undefined && !validUsage(body.usage)) {
+            return 'invalid_event_usage';
+        }
     }
     if (body.type === 'turn-end') {
         if (!TURN_STATUSES.has(body.status)) return 'invalid_turn_status';
         if (body.error !== undefined
             && (typeof body.error !== 'string' || body.error.length > 200)) {
             return 'invalid_turn_error';
+        }
+        if (body.model !== undefined && !isText(body.model, 128)) return 'invalid_event_model';
+        if (body.usage !== undefined && !validUsage(body.usage)) {
+            return 'invalid_event_usage';
         }
     }
     return null;
@@ -346,6 +429,7 @@ export async function createRelay({
     onGroupParentPending = null,
     pushQuietHours = null,
     pushPerTaskIntervalMs = 0,
+    pricing = null,
     rateLimit = 0,
     rateLimitWindowMs = 1000,
 } = {}) {
@@ -393,6 +477,7 @@ export async function createRelay({
     if (!Number.isSafeInteger(pushPerTaskIntervalMs) || pushPerTaskIntervalMs < 0) {
         throw new Error('INVALID_PUSH_INTERVAL');
     }
+    const priceTable = normalizePricing(pricing);
     if (!Number.isInteger(rateLimit) || rateLimit < 0) throw new Error('INVALID_RATE_LIMIT');
     if (!Number.isInteger(rateLimitWindowMs) || rateLimitWindowMs < 1) {
         throw new Error('INVALID_RATE_LIMIT_WINDOW');
@@ -974,6 +1059,113 @@ export async function createRelay({
             return;
         }
 
+        if (parts.length === 2 && parts[0] === 'v1' && parts[1] === 'usage'
+            && req.method === 'GET') {
+            if (!sendAuthError(res, tokenEntry(bearerToken(req)), ['pair', 'manager'])) return;
+            const usage = emptyUsage();
+            const byModel = Object.create(null);
+            for (const session of sessions.values()) {
+                if (session.usage) {
+                    for (const field of USAGE_FIELDS) usage[field] += session.usage[field] || 0;
+                    usage.calls += session.usage.calls || 0;
+                }
+                for (const [model, entry] of Object.entries(session.usageByModel || {})) {
+                    byModel[model] ||= emptyUsage();
+                    for (const field of USAGE_FIELDS) {
+                        byModel[model][field] += entry[field] || 0;
+                    }
+                    byModel[model].calls += entry.calls || 0;
+                }
+            }
+            const models = Object.create(null);
+            for (const [model, entry] of Object.entries(byModel)) {
+                const price = priceTable?.[model];
+                models[model] = {
+                    ...entry,
+                    estimatedCostUsd: price
+                        ? Math.round(usageCost(entry, price) * 1e6) / 1e6 : null,
+                };
+            }
+            const unpriced = priceTable
+                ? Object.keys(byModel).filter((model) => !priceTable[model]) : [];
+            let estimatedCostUsd = null;
+            if (priceTable && Object.keys(byModel).length > 0 && unpriced.length === 0) {
+                estimatedCostUsd = Object.values(models).reduce(
+                    (sum, entry) => sum + (entry.estimatedCostUsd || 0), 0,
+                );
+                estimatedCostUsd = Math.round(estimatedCostUsd * 1e6) / 1e6;
+            }
+            sendJson(res, 200, {
+                usage: { ...usage, estimatedCostUsd },
+                byModel: models,
+                pricingConfigured: priceTable !== null,
+                unpricedModels: unpriced,
+                tokenTtlMs,
+            });
+            return;
+        }
+
+        if (parts[0] === 'v1' && parts[1] === 'history' && req.method === 'GET') {
+            if (!sendAuthError(res, tokenEntry(bearerToken(req)), ['pair', 'manager'])) return;
+            if (parts.length === 2) {
+                const query = (url.searchParams.get('q') || '').trim();
+                if (query.length > MAX_HISTORY_QUERY_CHARS) {
+                    sendJson(res, 400, { error: 'invalid_query' });
+                    return;
+                }
+                let limit = 20;
+                const rawLimit = url.searchParams.get('limit');
+                if (rawLimit !== null) {
+                    if (!/^[0-9]+$/.test(rawLimit)) {
+                        sendJson(res, 400, { error: 'invalid_limit' });
+                        return;
+                    }
+                    limit = Number(rawLimit);
+                    if (limit < 1 || limit > MAX_HISTORY_ITEMS) {
+                        sendJson(res, 400, { error: 'invalid_limit' });
+                        return;
+                    }
+                }
+                let beforeMs = null;
+                const before = url.searchParams.get('before');
+                if (before !== null) {
+                    beforeMs = Date.parse(before);
+                    if (!Number.isFinite(beforeMs)) {
+                        sendJson(res, 400, { error: 'invalid_before' });
+                        return;
+                    }
+                }
+                const needle = query.toLowerCase();
+                const sorted = [...sessions.values()]
+                    .filter((session) => beforeMs === null
+                        || Date.parse(sessionUpdatedAt(session)) < beforeMs)
+                    .sort((a, b) => sessionUpdatedAt(b).localeCompare(sessionUpdatedAt(a)))
+                    .slice(0, MAX_HISTORY_SCAN_SESSIONS);
+                const items = [];
+                let hasMore = false;
+                for (const session of sorted) {
+                    const item = historyItem(session, needle || null);
+                    if (needle && item.matchCount === 0) continue;
+                    items.push(item);
+                    if (items.length > limit) {
+                        hasMore = true;
+                        break;
+                    }
+                }
+                sendJson(res, 200, { items: items.slice(0, limit), hasMore, tokenTtlMs });
+                return;
+            }
+            if (parts.length === 3) {
+                const session = sessions.get(parts[2]);
+                if (!session) {
+                    sendJson(res, 404, { error: 'not_found' });
+                    return;
+                }
+                sendJson(res, 200, { ...historyDetail(session), tokenTtlMs });
+                return;
+            }
+        }
+
         if (parts.length === 3 && parts[0] === 'v1' && parts[1] === 'hooks'
             && parts[2] === 'inbox' && req.method === 'GET') {
             try {
@@ -1419,6 +1611,7 @@ export async function createRelay({
                     eventCount: session.events.length,
                     lastMessageSeq: session.messages.at(-1)?.seq ?? 0,
                     lastEventSeq: session.events.at(-1)?.seq ?? 0,
+                    usage: usageSummary(session),
                     ...taskSummary(session),
                 };
                 if (isManager) {
@@ -1476,6 +1669,8 @@ export async function createRelay({
                 events: [],
                 commands: [],
                 commandIds: [],
+                usage: emptyUsage(),
+                usageByModel: Object.create(null),
                 pendingPermission: null,
                 pendingKind: null,
                 seenPermissions: new Set(),
@@ -2127,6 +2322,17 @@ export async function createRelay({
                 event.questions = body.questions;
             }
             if (body.type === 'assistant-message') event.content = body.content;
+            if (body.type === 'assistant-message' || body.type === 'turn-end') {
+                if (body.model !== undefined) event.model = body.model;
+                if (body.usage !== undefined) {
+                    event.usage = { ...body.usage };
+                    addUsage(session.usage, body.usage);
+                    const model = body.model || session.managedModel
+                        || session.provider?.model || 'unknown';
+                    session.usageByModel[model] ||= emptyUsage();
+                    addUsage(session.usageByModel[model], body.usage);
+                }
+            }
             if (body.type === 'permission-request') {
                 session.pendingPermission = body.requestId;
                 session.pendingKind = 'permission';
@@ -2663,6 +2869,155 @@ export async function createRelay({
         };
     }
 
+    function usageSummary(session) {
+        const usage = session.usage || emptyUsage();
+        const byModel = session.usageByModel || {};
+        const models = Object.keys(byModel);
+        const unpriced = priceTable
+            ? models.filter((model) => !priceTable[model]) : [];
+        let estimatedCostUsd = null;
+        if (priceTable && models.length > 0 && unpriced.length === 0) {
+            estimatedCostUsd = 0;
+            for (const model of models) {
+                estimatedCostUsd += usageCost(byModel[model], priceTable[model]);
+            }
+            estimatedCostUsd = Math.round(estimatedCostUsd * 1e6) / 1e6;
+        }
+        return {
+            ...usage,
+            estimatedCostUsd,
+            unpricedModels: unpriced,
+            pricingConfigured: priceTable !== null,
+        };
+    }
+
+    function sessionUpdatedAt(session) {
+        return session.managedUpdatedAt
+            || session.events.at(-1)?.at
+            || session.closedAt
+            || session.createdAt;
+    }
+
+    function historySnippet(text, needle) {
+        const idx = text.toLowerCase().indexOf(needle);
+        const start = Math.max(0, idx - 60);
+        const end = Math.min(text.length, idx + needle.length + 140);
+        return `${start > 0 ? '…' : ''}${text.slice(start, end)}${end < text.length ? '…' : ''}`;
+    }
+
+    function historyMatches(session, needle) {
+        if (!needle) return { count: 0, matches: [] };
+        let count = 0;
+        const matches = [];
+        const consider = (kind, seq, at, text) => {
+            if (typeof text !== 'string' || !text.toLowerCase().includes(needle)) return;
+            count += 1;
+            if (matches.length < MAX_HISTORY_MATCHES) {
+                matches.push({ kind, seq, at, text: historySnippet(text, needle) });
+            }
+        };
+        for (const message of session.messages.slice(-MAX_HISTORY_SCAN_RECORDS)) {
+            consider('message', message.seq, message.at, message.content);
+        }
+        for (const event of session.events.slice(-MAX_HISTORY_SCAN_RECORDS)) {
+            if (event.type === 'assistant-message') {
+                consider('assistant-message', event.seq, event.at, event.content);
+            } else if (event.type === 'permission-request'
+                || event.type === 'question-request') {
+                consider(event.type, event.seq, event.at,
+                    `${event.tool || ''} ${event.detail || ''}`);
+            } else if (event.type === 'request-status') {
+                consider('request-status', event.seq, event.at,
+                    `${event.kind || ''} ${event.status || ''} `
+                    + `${event.decision || ''} ${event.actor || ''}`);
+            } else if (event.type === 'turn-end') {
+                consider('turn-end', event.seq, event.at,
+                    `${event.status || ''} ${event.error || ''}`);
+            }
+        }
+        return { count, matches };
+    }
+
+    function historyItem(session, needle = null) {
+        const lastTurn = [...session.events].reverse()
+            .find((event) => event.type === 'turn-end') || null;
+        const lastOutput = [...session.events].reverse()
+            .find((event) => event.type === 'assistant-message')?.content || '';
+        const found = historyMatches(session, needle);
+        return {
+            sessionId: session.id,
+            providerId: session.provider?.id || 'unknown',
+            providerLabel: session.managedName
+                || session.managedProfileId
+                || session.provider?.id || 'unknown',
+            kind: session.kind,
+            taskId: session.taskId,
+            name: session.managedName,
+            state: session.managedState,
+            closed: Boolean(session.closedAt),
+            createdAt: session.createdAt,
+            closedAt: session.closedAt,
+            updatedAt: sessionUpdatedAt(session),
+            messageCount: session.messages.length,
+            eventCount: session.events.length,
+            lastTurn: lastTurn
+                ? { status: lastTurn.status, at: lastTurn.at, error: lastTurn.error || null }
+                : null,
+            lastOutput: String(lastOutput).slice(0, 500),
+            usage: usageSummary(session),
+            matchCount: found.count,
+            matches: found.matches,
+        };
+    }
+
+    function historyDetail(session) {
+        const messages = session.messages.slice(-MAX_HISTORY_DETAIL_RECORDS).map((message) => ({
+            seq: message.seq,
+            role: message.role,
+            content: String(message.content || '').slice(0, MAX_HISTORY_TEXT_CHARS),
+            at: message.at,
+            commandId: message.commandId ?? null,
+        }));
+        const wanted = new Set([
+            'assistant-message', 'turn-end', 'permission-request',
+            'question-request', 'request-status',
+        ]);
+        const events = session.events
+            .filter((event) => wanted.has(event.type))
+            .slice(-MAX_HISTORY_DETAIL_RECORDS)
+            .map((event) => {
+                const item = { seq: event.seq, at: event.at, type: event.type };
+                if (event.content !== undefined) {
+                    item.content = String(event.content).slice(0, MAX_HISTORY_TEXT_CHARS);
+                }
+                if (event.status !== undefined) item.status = event.status;
+                if (event.error !== undefined) item.error = event.error;
+                if (event.tool !== undefined) item.tool = event.tool;
+                if (event.detail !== undefined) {
+                    item.detail = String(event.detail).slice(0, MAX_HISTORY_TEXT_CHARS);
+                }
+                if (event.requestId !== undefined) item.requestId = event.requestId;
+                if (event.kind !== undefined) item.kind = event.kind;
+                if (event.decision !== undefined) item.decision = event.decision;
+                if (event.actor !== undefined) item.actor = event.actor;
+                if (event.trigger !== undefined && event.trigger !== null) {
+                    item.trigger = event.trigger;
+                }
+                if (event.parentDecision !== undefined) {
+                    item.parentDecision = event.parentDecision;
+                }
+                if (Array.isArray(event.questions)) item.questions = event.questions;
+                return item;
+            });
+        return {
+            session: historyItem(session),
+            messages,
+            events,
+            truncated: session.messages.length > messages.length
+                || session.events.length > events.length,
+        };
+    }
+
     function buildInbox() {
         const items = [];
         const terminalCutoff = Date.now() - 24 * 60 * 60 * 1000;
@@ -3047,6 +3402,19 @@ export async function createRelay({
             session.pendingKind = null;
             session.managedState = body.status === 'completed' ? 'completed' : 'failed';
             session.managedUpdatedAt = new Date().toISOString();
+        }
+        if (body.model !== undefined) {
+            if (!isText(body.model, 128)) return null;
+            event.model = body.model;
+        }
+        if (body.usage !== undefined) {
+            if (!validUsage(body.usage)) return null;
+            event.usage = { ...body.usage };
+            addUsage(session.usage, body.usage);
+            const model = body.model || session.managedModel
+                || session.provider?.model || 'unknown';
+            session.usageByModel[model] ||= emptyUsage();
+            addUsage(session.usageByModel[model], body.usage);
         }
         session.nextEventSeq += 1;
         if (body.eventId !== undefined) session.eventsById.set(body.eventId, event.seq);

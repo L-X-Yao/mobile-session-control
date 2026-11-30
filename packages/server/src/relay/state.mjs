@@ -118,6 +118,50 @@ function cursorValue(raw, field) {
     return raw[field];
 }
 
+const USAGE_FIELDS = [
+    'inputTokens', 'outputTokens', 'cacheReadInputTokens', 'cacheCreationInputTokens',
+];
+
+function storedUsage(raw) {
+    const usage = {
+        inputTokens: 0,
+        outputTokens: 0,
+        cacheReadInputTokens: 0,
+        cacheCreationInputTokens: 0,
+        calls: 0,
+    };
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return usage;
+    for (const field of USAGE_FIELDS) {
+        if (raw[field] === undefined) continue;
+        if (!Number.isSafeInteger(raw[field]) || raw[field] < 0) {
+            throw new Error('STATE_FILE_INVALID');
+        }
+        usage[field] = raw[field];
+    }
+    if (raw.calls !== undefined) {
+        if (!Number.isSafeInteger(raw.calls) || raw.calls < 0) {
+            throw new Error('STATE_FILE_INVALID');
+        }
+        usage.calls = raw.calls;
+    }
+    return usage;
+}
+
+function storedUsageByModel(raw) {
+    if (raw === undefined) return {};
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+        throw new Error('STATE_FILE_INVALID');
+    }
+    const out = Object.create(null);
+    for (const [model, usage] of Object.entries(raw)) {
+        if (typeof model !== 'string' || model.length === 0 || model.length > 128) {
+            throw new Error('STATE_FILE_INVALID');
+        }
+        out[model] = storedUsage(usage);
+    }
+    return out;
+}
+
 export function hydrateSession(raw) {
     if (!raw || typeof raw !== 'object' || typeof raw.id !== 'string'
         || typeof raw.clientToken !== 'string' || typeof raw.workerToken !== 'string'
@@ -153,6 +197,8 @@ export function hydrateSession(raw) {
         pendingKind: raw.pendingKind ?? (raw.pendingPermission ? 'permission' : null),
         messageIds: Array.isArray(raw.messageIds) ? raw.messageIds : [],
         commandIds: Array.isArray(raw.commandIds) ? raw.commandIds : [],
+        usage: storedUsage(raw.usage),
+        usageByModel: storedUsageByModel(raw.usageByModel),
         seenPermissions: new Set(raw.seenPermissions),
         eventsById: new Map(raw.eventsById),
     };

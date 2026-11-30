@@ -14,6 +14,35 @@ function fail(code) {
     throw error;
 }
 
+const TRANSCRIPT_USAGE_FIELDS = {
+    inputTokens: 'input_tokens',
+    outputTokens: 'output_tokens',
+    cacheReadInputTokens: 'cache_read_input_tokens',
+    cacheCreationInputTokens: 'cache_creation_input_tokens',
+};
+
+function transcriptUsage(message) {
+    const raw = message?.usage;
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+    const usage = {};
+    let any = false;
+    for (const [field, source] of Object.entries(TRANSCRIPT_USAGE_FIELDS)) {
+        if (raw[source] === undefined) continue;
+        if (!Number.isSafeInteger(raw[source]) || raw[source] < 0) return null;
+        usage[field] = raw[source];
+        any = true;
+    }
+    return any ? usage : null;
+}
+
+function mergeTranscriptUsage(base, extra) {
+    if (!base) return { ...extra };
+    for (const field of Object.keys(TRANSCRIPT_USAGE_FIELDS)) {
+        if (extra[field] !== undefined) base[field] = (base[field] || 0) + extra[field];
+    }
+    return base;
+}
+
 export class ManagedRegistry {
     constructor({
         stateHome,
@@ -225,7 +254,10 @@ export class ManagedRegistry {
         }
         let state = this.transcripts.get(task.taskId);
         if (!state || state.file !== file) {
-            state = { file, offset: 0, pending: '', line: 0 };
+            state = {
+                file, offset: 0, pending: '', line: 0,
+                pendingUsage: null, pendingUsageModel: null,
+            };
             this.transcripts.set(task.taskId, state);
         }
         if (stat.size < state.offset) {
@@ -261,15 +293,29 @@ export class ManagedRegistry {
                         .filter((part) => part?.type === 'text' && typeof part.text === 'string')
                         .map((part) => part.text)
                         .join('\n');
+                    const usage = transcriptUsage(obj.message);
+                    const model = typeof obj.message?.model === 'string'
+                        && obj.message.model.length > 0 && obj.message.model.length <= 128
+                        ? obj.message.model : null;
+                    if (usage) {
+                        state.pendingUsage = mergeTranscriptUsage(state.pendingUsage, usage);
+                        state.pendingUsageModel = model || state.pendingUsageModel;
+                    }
                     if (text.length > 0) {
-                        this.appendEvent(task.relay.sessionId, {
-                            type: 'assistant-message', content: text, eventId,
-                        });
+                        const body = { type: 'assistant-message', content: text, eventId };
+                        if (state.pendingUsage) body.usage = state.pendingUsage;
+                        if (state.pendingUsageModel) body.model = state.pendingUsageModel;
+                        this.appendEvent(task.relay.sessionId, body);
+                        state.pendingUsage = null;
+                        state.pendingUsageModel = null;
                     }
                 } else if (obj.type === 'system' && obj.subtype === 'turn_duration') {
-                    this.appendEvent(task.relay.sessionId, {
-                        type: 'turn-end', status: 'completed', eventId,
-                    });
+                    const body = { type: 'turn-end', status: 'completed', eventId };
+                    if (state.pendingUsage) body.usage = state.pendingUsage;
+                    if (state.pendingUsageModel) body.model = state.pendingUsageModel;
+                    this.appendEvent(task.relay.sessionId, body);
+                    state.pendingUsage = null;
+                    state.pendingUsageModel = null;
                 }
             } catch (error) {
                 this.onLog(`managed transcript ${task.taskId}: ${error.code || error.message}`);

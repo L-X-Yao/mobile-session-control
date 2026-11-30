@@ -53,6 +53,7 @@ inside the config are rejected. Required and optional fields:
 | `persistDelayMs` | no | Debounce for event-driven snapshot writes, 0-5000 ms, default 250; `0` writes synchronously and `close()` always flushes |
 | `pushPerTaskIntervalMs` | no | Minimum interval between approval pushes for one task, 0-86400000 ms, default 60000; suppressed pushes remain in the inbox |
 | `pushQuietHours` | no | Local-time quiet window `{ startHour, endHour }`, both 0-23 and different; pushes are suppressed inside it, cards remain in the inbox |
+| `pricing` | no | Model-to-price table for transcript token estimates: `{ "<model>": { "inputPerMTok", "outputPerMTok", "cacheReadPerMTok", "cacheWritePerMTok" } }`, USD per million tokens. Omit for no cost estimate; unknown models are reported as unpriced |
 
 The state snapshot contains session tokens and message/event content. When
 `stateKeyFile` is set the snapshot is AES-256-GCM ciphertext; the service refuses
@@ -64,6 +65,23 @@ umask 077
 head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n' > /absolute/private/state.key
 chmod 600 /absolute/private/state.key
 ```
+
+## Token estimates and history
+
+Managed sessions read token usage from each Claude Code transcript assistant
+entry and aggregate input, output, cache-read and cache-write tokens. The relay
+never reads provider balances or quotas; those remain `NO_DATA`. When `pricing`
+is configured, `GET /v1/usage` and each session's `usage` include an estimated
+cost in USD. Models without a price entry are listed in `unpricedModels` and
+leave the estimate `null` rather than guessing.
+
+`GET /v1/history` lists retained sessions (newest first) and supports a bounded
+case-insensitive search over user messages, assistant output, approvals,
+decisions and turn results. `GET /v1/history/:sessionId` returns the last 200
+messages and relevant events read-only. History is limited to sessions retained
+in memory: `maxClosedSessions` controls how many closed sessions survive. The
+phone's History screen uses these endpoints; it never exposes worker or client
+tokens.
 
 ## Fake mode
 
@@ -324,6 +342,7 @@ one of:
 | `SERVICE_MODE_INVALID` | `mode` is not `fake` or `real` |
 | `SERVICE_<FIELD>_INVALID` | Port, host, poll, TTL, rate-limit, closed-session cap or a path field is invalid or relative |
 | `SERVICE_PROVIDER_INVALID` | Fake-mode provider metadata is missing or malformed |
+| `SERVICE_PRICING_INVALID` | `pricing` is not a model-to-price object with non-negative finite numbers |
 | `SERVICE_FAKE_HOST_MISSING` | Fake host script does not exist |
 | `SERVICE_PHASE9_CONFIG_INVALID` | Real mode has no absolute `phase9Config` path |
 | `SERVICE_REAL_STATE_REQUIRED` | Real mode has no `stateFile`; there is no writable root to validate |

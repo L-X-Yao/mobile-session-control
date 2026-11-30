@@ -171,3 +171,87 @@ test('registry does not stop a starting task during the grace window', async (t)
     result = await registry.scan();
     assert.equal(result[0].task.state, 'stopped');
 });
+
+test('registry forwards transcript token usage without double counting tool-only turns', async (t) => {
+    const relay = await createRelay({ port: 0 });
+    t.after(() => relay.close());
+    const stateHome = fs.mkdtempSync(path.join(os.tmpdir(), 'msc-reg-usage-state-'));
+    const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'msc-reg-usage-cwd-'));
+    const configDir = fs.mkdtempSync(path.join(os.tmpdir(), 'msc-reg-usage-config-'));
+    t.after(() => {
+        for (const dir of [stateHome, cwd, configDir]) fs.rmSync(dir, { recursive: true, force: true });
+    });
+    const profileConfigPath = path.join(stateHome, 'profiles.json');
+    fs.writeFileSync(profileConfigPath, '{}\n', { mode: 0o600 });
+    const taskId = `tsk_${'5'.repeat(32)}`;
+    createTaskRoot({
+        stateHome,
+        taskId,
+        name: 'msc-usage',
+        cwd,
+        profileId: 'deepseek',
+        model: 'deepseek-flash[1m]',
+        profileConfigPath,
+    });
+    const agents = [{
+        id: 'abcdef12',
+        sessionId: 'native-usage',
+        name: 'msc-usage',
+        kind: 'background',
+        status: 'busy',
+        state: 'working',
+        pid: 1,
+    }];
+    const registry = new ManagedRegistry({
+        stateHome,
+        relayUrl: relay.url,
+        managerToken: relay.managerToken,
+        claudePath: process.execPath,
+        envForTask: () => ({ CLAUDE_CONFIG_DIR: configDir }),
+        registerManagedTask: (binding) => relay.registerManagedTask(binding),
+        appendEvent: (sessionId, event) => relay.appendManagedEvent(sessionId, event),
+        listAgents: () => agents,
+        scanMs: 1000,
+    });
+    const first = await registry.scan();
+    assert.equal(first.length, 1);
+    const sessionId = first[0].task.relay.sessionId;
+    const projectDir = cwd.replace(/[^A-Za-z0-9_-]/g, '-');
+    const transcript = path.join(configDir, 'projects', projectDir, 'native-usage.jsonl');
+    fs.mkdirSync(path.dirname(transcript), { recursive: true });
+    fs.writeFileSync(transcript, [
+        JSON.stringify({
+            type: 'assistant',
+            message: {
+                model: 'deepseek-flash[1m]',
+                content: [{ type: 'text', text: 'hello usage' }],
+                usage: {
+                    input_tokens: 12,
+                    output_tokens: 3,
+                    cache_read_input_tokens: 4,
+                },
+            },
+        }),
+        JSON.stringify({
+            type: 'assistant',
+            message: {
+                model: 'deepseek-flash[1m]',
+                content: [{ type: 'tool_use', id: 't1', name: 'Bash', input: {} }],
+                usage: { input_tokens: 7, output_tokens: 1 },
+            },
+        }),
+        JSON.stringify({ type: 'system', subtype: 'turn_duration' }),
+    ].join('\n') + '\n');
+    await registry.scan();
+    const session = relay.sessions.get(sessionId);
+    assert.equal(session.usage.inputTokens, 19);
+    assert.equal(session.usage.outputTokens, 4);
+    assert.equal(session.usage.cacheReadInputTokens, 4);
+    assert.equal(session.usage.calls, 2);
+    const messages = session.events.filter((event) => event.type === 'assistant-message');
+    assert.equal(messages.length, 1);
+    assert.equal(messages[0].usage.inputTokens, 12);
+    assert.equal(messages[0].model, 'deepseek-flash[1m]');
+    const turnEnd = session.events.find((event) => event.type === 'turn-end');
+    assert.equal(turnEnd.usage.inputTokens, 7);
+});
