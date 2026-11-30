@@ -6,6 +6,7 @@ import java.io.BufferedReader
 import java.io.InputStreamReader
 import java.net.HttpURLConnection
 import java.net.URL
+import java.net.URLEncoder
 import java.nio.charset.StandardCharsets
 import java.util.UUID
 
@@ -16,6 +17,16 @@ data class Provider(
     val effort: String,
     val transport: String,
     val enabled: Boolean,
+)
+
+data class UsageInfo(
+    val inputTokens: Long = 0,
+    val outputTokens: Long = 0,
+    val cacheReadInputTokens: Long = 0,
+    val cacheCreationInputTokens: Long = 0,
+    val calls: Int = 0,
+    val estimatedCostUsd: Double? = null,
+    val pricingConfigured: Boolean = false,
 )
 
 data class SessionInfo(
@@ -38,6 +49,58 @@ data class SessionInfo(
     val groupId: String? = null,
     val groupRole: String? = null,
     val groupState: String? = null,
+    val usage: UsageInfo = UsageInfo(),
+)
+
+data class HistoryMatch(
+    val kind: String,
+    val text: String,
+    val at: String?,
+)
+
+data class HistoryItem(
+    val sessionId: String,
+    val providerId: String,
+    val providerLabel: String,
+    val name: String?,
+    val taskId: String?,
+    val state: String?,
+    val closed: Boolean,
+    val updatedAt: String?,
+    val lastTurnStatus: String?,
+    val lastOutput: String?,
+    val messageCount: Int,
+    val eventCount: Int,
+    val usage: UsageInfo,
+    val matchCount: Int,
+    val matches: List<HistoryMatch>,
+)
+
+data class HistoryMessage(
+    val seq: Long,
+    val role: String,
+    val content: String,
+    val at: String?,
+)
+
+data class HistoryEvent(
+    val seq: Long,
+    val type: String,
+    val at: String?,
+    val content: String?,
+    val status: String?,
+    val error: String?,
+    val tool: String?,
+    val detail: String?,
+    val kind: String?,
+    val decision: String?,
+    val actor: String?,
+)
+
+data class HistoryDetail(
+    val session: HistoryItem,
+    val messages: List<HistoryMessage>,
+    val events: List<HistoryEvent>,
 )
 
 data class IssuedToken(val token: String, val ttlMs: Long)
@@ -147,8 +210,62 @@ internal class MscClient : TokenRenewalClient {
                 groupId = item.optJSONObject("group")?.optString("groupId")?.ifEmpty { null },
                 groupRole = item.optJSONObject("group")?.optString("role")?.ifEmpty { null },
                 groupState = item.optJSONObject("group")?.optString("state")?.ifEmpty { null },
+                usage = item.optJSONObject("usage")?.usageInfo() ?: UsageInfo(),
             )
         }
+    }
+
+    fun history(
+        baseUrl: String,
+        token: String,
+        query: String,
+        limit: Int = 20,
+    ): List<HistoryItem> {
+        val encoded = URLEncoder.encode(query, StandardCharsets.UTF_8.name())
+        val response = request(
+            baseUrl,
+            "/v1/history?limit=$limit&q=$encoded",
+            token,
+            "GET",
+            null,
+        )
+        val array = response.optJSONArray("items") ?: JSONArray()
+        return (0 until array.length()).map { index -> array.getJSONObject(index).historyItem() }
+    }
+
+    fun historyDetail(baseUrl: String, token: String, sessionId: String): HistoryDetail {
+        val response = request(baseUrl, "/v1/history/$sessionId", token, "GET", null)
+        val messages = response.optJSONArray("messages") ?: JSONArray()
+        val events = response.optJSONArray("events") ?: JSONArray()
+        return HistoryDetail(
+            session = response.optJSONObject("session")?.historyItem()
+                ?: error("invalid_history_response"),
+            messages = (0 until messages.length()).map { index ->
+                val item = messages.getJSONObject(index)
+                HistoryMessage(
+                    seq = item.optLong("seq", 0),
+                    role = item.optString("role", "user"),
+                    content = item.optString("content"),
+                    at = item.optString("at").ifEmpty { null },
+                )
+            },
+            events = (0 until events.length()).map { index ->
+                val item = events.getJSONObject(index)
+                HistoryEvent(
+                    seq = item.optLong("seq", 0),
+                    type = item.optString("type"),
+                    at = item.optString("at").ifEmpty { null },
+                    content = item.optString("content").ifEmpty { null },
+                    status = item.optString("status").ifEmpty { null },
+                    error = item.optString("error").ifEmpty { null },
+                    tool = item.optString("tool").ifEmpty { null },
+                    detail = item.optString("detail").ifEmpty { null },
+                    kind = item.optString("kind").ifEmpty { null },
+                    decision = item.optString("decision").ifEmpty { null },
+                    actor = item.optString("actor").ifEmpty { null },
+                )
+            },
+        )
     }
 
     fun inbox(baseUrl: String, token: String): List<InboxItem> {
@@ -406,3 +523,44 @@ internal class MscClient : TokenRenewalClient {
         }
     }
 }
+
+private fun JSONObject.usageInfo(): UsageInfo = UsageInfo(
+    inputTokens = optLong("inputTokens", 0),
+    outputTokens = optLong("outputTokens", 0),
+    cacheReadInputTokens = optLong("cacheReadInputTokens", 0),
+    cacheCreationInputTokens = optLong("cacheCreationInputTokens", 0),
+    calls = optInt("calls", 0),
+    estimatedCostUsd = if (has("estimatedCostUsd") && !isNull("estimatedCostUsd")) {
+        optDouble("estimatedCostUsd", 0.0)
+    } else {
+        null
+    },
+    pricingConfigured = optBoolean("pricingConfigured", false),
+)
+
+private fun JSONObject.historyItem(): HistoryItem = HistoryItem(
+    sessionId = optString("sessionId"),
+    providerId = optString("providerId", "unknown"),
+    providerLabel = optString("providerLabel", "unknown"),
+    name = optString("name").ifEmpty { null },
+    taskId = optString("taskId").ifEmpty { null },
+    state = optString("state").ifEmpty { null },
+    closed = optBoolean("closed", false),
+    updatedAt = optString("updatedAt").ifEmpty { null },
+    lastTurnStatus = optJSONObject("lastTurn")?.optString("status")?.ifEmpty { null },
+    lastOutput = optString("lastOutput").ifEmpty { null },
+    messageCount = optInt("messageCount", 0),
+    eventCount = optInt("eventCount", 0),
+    usage = optJSONObject("usage")?.usageInfo() ?: UsageInfo(),
+    matchCount = optInt("matchCount", 0),
+    matches = optJSONArray("matches")?.let { array ->
+        (0 until array.length()).map { index ->
+            val item = array.getJSONObject(index)
+            HistoryMatch(
+                kind = item.optString("kind"),
+                text = item.optString("text"),
+                at = item.optString("at").ifEmpty { null },
+            )
+        }
+    } ?: emptyList(),
+)

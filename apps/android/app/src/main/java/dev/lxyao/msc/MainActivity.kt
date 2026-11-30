@@ -72,6 +72,7 @@ import com.journeyapps.barcodescanner.ScanOptions
 import org.unifiedpush.android.connector.UnifiedPush
 import org.json.JSONArray
 import org.json.JSONObject
+import java.util.Locale
 
 private val DarkColors = darkColorScheme(
     primary = Color(0xFF4FD1C5),
@@ -108,6 +109,8 @@ class MainActivity : FragmentActivity() {
                             Screen.Pair -> PairScreen(state, model)
                             Screen.Sessions -> SessionsScreen(state, model)
                             Screen.Chat -> ChatScreen(state, model)
+                            Screen.History -> HistoryScreen(state, model)
+                            Screen.HistoryDetail -> HistoryDetailScreen(state, model)
                         }
                     }
                 }
@@ -269,6 +272,7 @@ private fun SessionsScreen(state: UiState, model: MscViewModel) {
             TopAppBar(
                 title = { Text("会话") },
                 actions = {
+                    TextButton(onClick = model::openHistory) { Text("历史") }
                     TextButton(onClick = model::loadSessions) { Text("刷新") }
                 },
                 colors = TopAppBarDefaults.topAppBarColors(
@@ -300,6 +304,163 @@ private fun SessionsScreen(state: UiState, model: MscViewModel) {
                 items(state.sessions, key = { it.sessionId }) { session ->
                     SessionCard(session, state, model)
                 }
+            }
+        }
+    }
+}
+
+private fun usageLabel(usage: UsageInfo): String {
+    val tokens = usage.inputTokens + usage.outputTokens +
+        usage.cacheReadInputTokens + usage.cacheCreationInputTokens
+    val cost = usage.estimatedCostUsd?.let { " · $${"%.4f".format(Locale.US, it)}" } ?: ""
+    return "${tokens} tok$cost"
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun HistoryScreen(state: UiState, model: MscViewModel) {
+    Scaffold(
+        topBar = {
+            TopAppBar(
+                title = { Text("历史") },
+                navigationIcon = {
+                    TextButton(onClick = model::backFromHistory) { Text("返回") }
+                },
+                colors = TopAppBarDefaults.topAppBarColors(
+                    containerColor = MaterialTheme.colorScheme.surface,
+                ),
+            )
+        },
+    ) { padding ->
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(padding)
+                .padding(16.dp),
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                OutlinedTextField(
+                    value = state.historyQuery,
+                    onValueChange = model::setHistoryQuery,
+                    modifier = Modifier.weight(1f),
+                    singleLine = true,
+                    label = { Text("搜索消息与决策") },
+                )
+                Spacer(Modifier.width(8.dp))
+                Button(onClick = model::searchHistory, enabled = !state.historyLoading) {
+                    Text("搜索")
+                }
+            }
+            state.error?.let {
+                Text(it, color = MaterialTheme.colorScheme.error, modifier = Modifier.padding(top = 8.dp))
+            }
+            Spacer(Modifier.height(8.dp))
+            if (state.historyLoading) Text("加载中")
+            LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                items(state.historyItems, key = { it.sessionId }) { item ->
+                    HistoryCard(item) { model.openHistoryItem(item) }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun HistoryCard(item: HistoryItem, onClick: () -> Unit) {
+    Card(
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(
+            modifier = Modifier.padding(14.dp),
+        ) {
+            Text(
+                item.name ?: item.providerLabel,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Text(
+                (if (item.closed) "已结束" else (item.state ?: "运行中")) +
+                    " · ${item.messageCount} 消息 · ${item.eventCount} 事件" +
+                    (item.lastTurnStatus?.let { " · $it" } ?: ""),
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                style = MaterialTheme.typography.bodySmall,
+            )
+            Text(
+                usageLabel(item.usage),
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                style = MaterialTheme.typography.bodySmall,
+            )
+            item.lastOutput?.takeIf { it.isNotBlank() }?.let {
+                Text(it, maxLines = 2, overflow = TextOverflow.Ellipsis,
+                    style = MaterialTheme.typography.bodySmall)
+            }
+            if (item.matchCount > 0) {
+                Text("匹配 ${item.matchCount} 处", style = MaterialTheme.typography.bodySmall)
+            }
+            item.matches.forEach { match ->
+                Text("· ${match.text}", style = MaterialTheme.typography.bodySmall)
+            }
+            TextButton(onClick = onClick) { Text("查看") }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun HistoryDetailScreen(state: UiState, model: MscViewModel) {
+    val detail = state.historyDetail
+    Scaffold(
+        topBar = {
+            TopAppBar(
+                title = { Text("历史详情") },
+                navigationIcon = {
+                    TextButton(onClick = model::backToHistory) { Text("返回") }
+                },
+                colors = TopAppBarDefaults.topAppBarColors(
+                    containerColor = MaterialTheme.colorScheme.surface,
+                ),
+            )
+        },
+    ) { padding ->
+        if (detail == null) {
+            Column(modifier = Modifier.padding(padding).padding(16.dp)) {
+                Text(if (state.historyLoading) "加载中" else "无记录")
+            }
+        } else LazyColumn(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(padding)
+                .padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            item {
+                Text(detail.session.name ?: detail.session.providerLabel,
+                    fontWeight = FontWeight.SemiBold)
+                Text(
+                    (if (detail.session.closed) "已结束" else (detail.session.state ?: "运行中")) +
+                        " · " + usageLabel(detail.session.usage),
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    style = MaterialTheme.typography.bodySmall,
+                )
+            }
+            items(detail.messages, key = { "m-${it.seq}" }) { message ->
+                Text("用户：${message.content}", style = MaterialTheme.typography.bodySmall)
+            }
+            items(detail.events, key = { "e-${it.seq}" }) { event ->
+                val body = event.content ?: event.detail ?: event.error
+                val head = when (event.type) {
+                    "assistant-message" -> "回复"
+                    "turn-end" -> "回合结束：${event.status ?: "unknown"}"
+                    "request-status" -> "决策：${event.kind ?: ""} ${event.status ?: ""} " +
+                        "${event.decision ?: ""} ${event.actor ?: ""}".trim()
+                    "permission-request" -> "审批：${event.tool ?: ""}"
+                    "question-request" -> "提问"
+                    else -> event.type
+                }
+                Text("$head${body?.let { " · $it" } ?: ""}",
+                    style = MaterialTheme.typography.bodySmall)
             }
         }
     }
@@ -572,7 +733,7 @@ private fun ChatScreen(state: UiState, model: MscViewModel) {
                 .padding(horizontal = 12.dp, vertical = 8.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            items(state.events) { event ->
+            items(visibleChatEvents(state.events)) { event ->
                 when (event.type) {
                     "local-user-message", "user-message" -> Bubble(event.content.orEmpty(), true)
                     "assistant-message" -> Bubble(event.content.orEmpty(), false)

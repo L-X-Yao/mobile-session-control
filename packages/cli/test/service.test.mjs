@@ -361,6 +361,26 @@ test('service config rejects unsafe or incomplete files', async (t) => {
         }, 'quiet-bad.json')),
         /SERVICE_PUSH_QUIET_HOURS_INVALID/,
     );
+    assert.equal(loaded.pricing, null);
+    const priced = loadServiceConfig(writeConfig(dir, {
+        ...base,
+        pricing: { 'm1-demo': { inputPerMTok: 1, outputPerMTok: 2 } },
+    }, 'priced.json'));
+    assert.deepEqual({ ...priced.pricing }, {
+        'm1-demo': { inputPerMTok: 1, outputPerMTok: 2 },
+    });
+    assert.throws(
+        () => loadServiceConfig(writeConfig(dir, {
+            ...base, pricing: { 'm1-demo': { inputPerMTok: -1 } },
+        }, 'priced-bad.json')),
+        /SERVICE_PRICING_INVALID/,
+    );
+    assert.throws(
+        () => loadServiceConfig(writeConfig(dir, {
+            ...base, pricing: { 'm1-demo': {} },
+        }, 'priced-empty.json')),
+        /SERVICE_PRICING_INVALID/,
+    );
 
     assert.throws(
         () => loadServiceConfig(writeConfig(dir, { ...base, mode: 'other' }, 'mode.json')),

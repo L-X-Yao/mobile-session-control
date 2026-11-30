@@ -158,6 +158,35 @@ function integerOption(value, field, min, max) {
     return value;
 }
 
+function priceTable(value) {
+    if (value === undefined || value === null) return null;
+    if (typeof value !== 'object' || Array.isArray(value)) {
+        throw new Error('SERVICE_PRICING_INVALID');
+    }
+    const out = Object.create(null);
+    for (const [model, price] of Object.entries(value)) {
+        if (typeof model !== 'string' || model.length === 0 || model.length > 128
+            || !price || typeof price !== 'object' || Array.isArray(price)) {
+            throw new Error('SERVICE_PRICING_INVALID');
+        }
+        const entry = {};
+        let any = false;
+        for (const field of ['inputPerMTok', 'outputPerMTok',
+            'cacheReadPerMTok', 'cacheWritePerMTok']) {
+            if (price[field] === undefined) continue;
+            if (typeof price[field] !== 'number' || !Number.isFinite(price[field])
+                || price[field] < 0 || price[field] > 1_000_000) {
+                throw new Error('SERVICE_PRICING_INVALID');
+            }
+            entry[field] = price[field];
+            any = true;
+        }
+        if (!any) throw new Error('SERVICE_PRICING_INVALID');
+        out[model] = entry;
+    }
+    return out;
+}
+
 function pushQuietHours(value) {
     if (value === undefined || value === null) return null;
     if (typeof value !== 'object' || Array.isArray(value)
@@ -210,6 +239,7 @@ export function loadServiceConfig(configPath) {
         parsed.pushPerTaskIntervalMs, 'PUSH_PER_TASK_INTERVAL_MS', 0, 86_400_000,
     ) ?? 60_000;
     const quietHours = pushQuietHours(parsed.pushQuietHours);
+    const pricing = priceTable(parsed.pricing);
     const stateFile = optionalAbsolute(parsed.stateFile, 'STATE_FILE');
     const stateKeyFile = optionalAbsolute(parsed.stateKeyFile, 'STATE_KEY_FILE');
     const pairingFile = optionalAbsolute(parsed.pairingFile, 'PAIRING_FILE');
@@ -244,6 +274,7 @@ export function loadServiceConfig(configPath) {
         eventLogKeep,
         pushPerTaskIntervalMs,
         pushQuietHours: quietHours,
+        pricing,
     };
     if (parsed.mode === 'fake') {
         if (parsed.native !== undefined) throw new Error('SERVICE_NATIVE_REQUIRES_REAL');
@@ -389,6 +420,7 @@ export async function runService(config) {
             onGroupParentPending: (info) => managedRegistryRef?.wakeParent(info),
             pushQuietHours: config.pushQuietHours,
             pushPerTaskIntervalMs: config.pushPerTaskIntervalMs,
+            pricing: config.pricing,
             tokenTtlMs: config.tokenTtlMs,
             rateLimit: config.rateLimit,
             rateLimitWindowMs: config.rateLimitWindowMs,

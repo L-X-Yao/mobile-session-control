@@ -14,6 +14,32 @@ function fail(code) {
     throw error;
 }
 
+const TRANSCRIPT_USAGE_FIELDS = {
+    inputTokens: 'input_tokens',
+    outputTokens: 'output_tokens',
+    cacheReadInputTokens: 'cache_read_input_tokens',
+    cacheCreationInputTokens: 'cache_creation_input_tokens',
+};
+// Keep this equal to the relay's MAX_USAGE_TOKENS. An oversized or malformed
+// usage object is ignored without dropping the transcript event itself.
+const MAX_TRANSCRIPT_USAGE_TOKENS = 1_000_000_000_000;
+
+function transcriptUsage(message) {
+    const raw = message?.usage;
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+    const usage = {};
+    let any = false;
+    for (const [field, source] of Object.entries(TRANSCRIPT_USAGE_FIELDS)) {
+        if (raw[source] === undefined) continue;
+        if (!Number.isSafeInteger(raw[source]) || raw[source] < 0
+            || raw[source] > MAX_TRANSCRIPT_USAGE_TOKENS) return null;
+        usage[field] = raw[source];
+        any = true;
+    }
+    return any ? usage : null;
+}
+
+
 export class ManagedRegistry {
     constructor({
         stateHome,
@@ -261,10 +287,24 @@ export class ManagedRegistry {
                         .filter((part) => part?.type === 'text' && typeof part.text === 'string')
                         .map((part) => part.text)
                         .join('\n');
+                    const usage = transcriptUsage(obj.message);
+                    const model = typeof obj.message?.model === 'string'
+                        && obj.message.model.length > 0 && obj.message.model.length <= 128
+                        ? obj.message.model : null;
+                    // Each assistant transcript entry owns one API call. Emit
+                    // its usage separately so tool-only entries and subagent
+                    // models are never merged or misattributed.
+                    if (usage) {
+                        const usageBody = {
+                            type: 'assistant-usage', usage, eventId: `${eventId}-usage`,
+                        };
+                        if (model) usageBody.model = model;
+                        this.appendEvent(task.relay.sessionId, usageBody);
+                    }
                     if (text.length > 0) {
-                        this.appendEvent(task.relay.sessionId, {
-                            type: 'assistant-message', content: text, eventId,
-                        });
+                        const body = { type: 'assistant-message', content: text, eventId };
+                        if (model) body.model = model;
+                        this.appendEvent(task.relay.sessionId, body);
                     }
                 } else if (obj.type === 'system' && obj.subtype === 'turn_duration') {
                     this.appendEvent(task.relay.sessionId, {

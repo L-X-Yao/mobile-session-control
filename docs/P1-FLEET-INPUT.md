@@ -20,6 +20,37 @@ execution plan; it does not change the frozen P1 task-group contract.
   current draft; the user still presses Send.
 - Offline build verified; a real device/recognizer remains `NO_DATA`.
 
+### E3 transcript token aggregation
+
+- The relay accepts a dedicated `assistant-usage` event and optional `usage` on
+  `assistant-message`/`turn-end`: `inputTokens`, `outputTokens`,
+  `cacheReadInputTokens`, `cacheCreationInputTokens`, each a non-negative
+  integer up to 1e12. Duplicate `eventId` values are not double counted.
+- Managed sessions read `message.usage` from every Claude Code transcript
+  assistant entry and emit one `assistant-usage` event per API call, carrying
+  that entry's model. Tool-only entries and subagent models are therefore not
+  merged or misattributed. Per-session and per-model totals survive restart;
+  aggregates clamp at `Number.MAX_SAFE_INTEGER` so a long-lived snapshot still
+  hydrates.
+- `pricing` in `service.json` is a model-to-USD-per-million-token table.
+  `GET /v1/usage` and each session's `usage` expose totals and an estimated
+  cost. Unknown models are listed in `unpricedModels` and leave the estimate
+  `null`; provider balances and quotas remain `NO_DATA`.
+
+### E5 history and search
+
+- `GET /v1/history` lists retained sessions by the newest of state-change and
+  event time, with bounded case-insensitive search over user messages,
+  assistant output, approvals, decisions and turn results. Search scans every
+  retained session; `offset`/`nextOffset` page a capped result window.
+  `GET /v1/history/:sessionId` returns at most 200 recent messages and relevant
+  events read-only.
+- Both endpoints require the device pair token or manager token and never
+  include worker/client tokens or native session IDs. History covers sessions
+  retained in memory; `maxClosedSessions` bounds closed retention.
+- The Android app adds a History screen with search and a read-only detail
+  view; each item shows token totals and an estimated cost when configured.
+
 ### E7 notification budget (relay/service)
 
 | Config | Behavior |
@@ -38,13 +69,9 @@ no new timer template is added in this batch.
 ## Not started
 
 - E1 multi-server switching and per-machine grouping.
-- E3 transcript token aggregation and configurable price table; provider
-  balance/quota remains `NO_DATA`.
 - E4 start a task from the phone (whitelist-only projects, fixed manual mode,
   default off).
-- E5 history/archive/search UI.
 - E6 PWA inbox/approval fallback.
-- E7 backup timer template (operator timer remains external).
 
 Real provider, real phone, ADB, Tailscale, deployment, 24-hour behavior and
 release remain `NO_DATA` and user-gated.
