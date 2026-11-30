@@ -1166,6 +1166,74 @@ function applyEvent(session, event) {
     }
 }
 
+const MAX_ACTION_DETAIL = 12000;
+
+function approvalActionSections(event) {
+    const action = event?.action;
+    if (!action || typeof action !== 'object' || Array.isArray(action)) return [];
+    const sections = [];
+    const seen = new Set();
+    let total = 0;
+    let omitted = false;
+    const add = (label, value) => {
+        if (typeof value !== 'string' || value.length === 0) return;
+        const text = value.length > MAX_ACTION_DETAIL
+            ? `${value.slice(0, MAX_ACTION_DETAIL)}\n…[已截断]` : value;
+        if (sections.length >= 20 || total + text.length > 60000) {
+            omitted = true;
+            return;
+        }
+        const key = `${label}\u0000${text}`;
+        if (seen.has(key)) return;
+        seen.add(key);
+        total += text.length;
+        sections.push({ label, text });
+    };
+    add('命令', action.command);
+    add('说明', action.description);
+    for (const key of ['file_path', 'path', 'notebook_path']) add('路径', action[key]);
+    add('内容', action.content);
+    add('旧内容', action.old_string);
+    add('新内容', action.new_string);
+    add('新源', action.new_source);
+    if (Array.isArray(action.edits)) {
+        action.edits.forEach((edit, index) => {
+            if (!edit || typeof edit !== 'object') return;
+            add(`编辑 ${index + 1} 旧内容`, edit.old_string);
+            add(`编辑 ${index + 1} 新内容`, edit.new_string);
+        });
+    }
+    if (omitted) {
+        sections.push({
+            label: '提示',
+            text: '其余动作内容未显示（已达展示上限）',
+            omitted: true,
+        });
+    }
+    return sections;
+}
+
+function approvalActionBox(event) {
+    const sections = approvalActionSections(event);
+    if (sections.length === 0) return null;
+    const box = document.createElement('details');
+    box.className = 'approval-action';
+    const summary = document.createElement('summary');
+    summary.textContent = sections.some((section) => section.omitted)
+        ? '完整动作（已截断）' : '完整动作';
+    box.appendChild(summary);
+    for (const section of sections) {
+        const label = document.createElement('div');
+        label.className = 'approval-action-label';
+        label.textContent = section.label;
+        const value = document.createElement('pre');
+        value.className = 'approval-action-value';
+        value.textContent = section.text;
+        box.append(label, value);
+    }
+    return box;
+}
+
 function renderApproval(session, event, interactive = true) {
     const card = document.createElement('div');
     card.className = 'approval';
@@ -1195,7 +1263,9 @@ function renderApproval(session, event, interactive = true) {
         });
         actions.appendChild(button);
     }
-    card.append(title, detail, flags, actions);
+    const actionBox = approvalActionBox(event);
+    if (actionBox) card.append(title, detail, flags, actionBox, actions);
+    else card.append(title, detail, flags, actions);
     chat.appendChild(card);
     chat.scrollTop = chat.scrollHeight;
 }
