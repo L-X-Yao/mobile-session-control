@@ -20,6 +20,23 @@ execution plan; it does not change the frozen P1 task-group contract.
   current draft; the user still presses Send.
 - Offline build verified; a real device/recognizer remains `NO_DATA`.
 
+### E1 multi-server
+
+- The Android app stores a list of servers in encrypted preferences: random
+  server id, machine label, base URL and that server's device token. The legacy
+  single-server keys migrate into one labeled server; session tokens are
+  rewritten as `<serverId>:<sessionId>`.
+- The sessions screen switches servers from the top bar and adds another server
+  through the same pairing screen. A session keeps the server it was opened
+  from: poll, send, decide, answer, stop and close use that origin's URL and
+  token, not the currently selected list server. Token renewal writes only the
+  matching server slot.
+- One push endpoint registers with every configured server using each server's
+  device token; removing a server clears its token slots.
+- `npm run multi:server:e2e` starts two loopback fake relays and verifies
+  session lists, pairing and client tokens do not cross origins. A real phone
+  driving two real servers remains `NO_DATA`.
+
 ### E3 transcript token aggregation
 
 - The relay accepts a dedicated `assistant-usage` event and optional `usage` on
@@ -68,7 +85,6 @@ no new timer template is added in this batch.
 
 ## Not started
 
-- E1 multi-server switching and per-machine grouping.
 - E4 start a task from the phone (whitelist-only projects, fixed manual mode,
   default off).
 - E6 PWA inbox/approval fallback.

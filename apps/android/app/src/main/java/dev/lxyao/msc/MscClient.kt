@@ -50,6 +50,8 @@ data class SessionInfo(
     val groupRole: String? = null,
     val groupState: String? = null,
     val usage: UsageInfo = UsageInfo(),
+    val serverId: String? = null,
+    val serverLabel: String? = null,
 )
 
 data class HistoryMatch(
@@ -120,6 +122,8 @@ data class InboxItem(
     val childName: String? = null,
     val trigger: String? = null,
     val parentDecision: String? = null,
+    val serverId: String? = null,
+    val serverLabel: String? = null,
 )
 
 data class ProviderCatalog(val providers: List<Provider>, val tokenTtlMs: Long)

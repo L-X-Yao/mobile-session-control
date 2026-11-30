@@ -17,6 +17,28 @@ internal interface TokenRenewalClient {
     fun renew(baseUrl: String, token: String): IssuedToken
 }
 
+// TokenKeeper stays server-agnostic; this adapter binds it to one server so a
+// renewal can never write another server's credential slot.
+internal class ServerTokenStore(
+    private val store: MscStore,
+    private val serverId: String,
+) : TokenStore {
+    override fun deviceStamp(): TokenStamp? = store.deviceStamp(serverId)
+
+    override fun saveDeviceToken(token: String, ttlMs: Long, issuedAtMs: Long) =
+        store.saveDeviceToken(serverId, token, ttlMs, issuedAtMs)
+
+    override fun sessionStamp(sessionId: String): TokenStamp? =
+        store.sessionStamp(serverId, sessionId)
+
+    override fun saveSessionToken(
+        sessionId: String,
+        token: String,
+        ttlMs: Long,
+        issuedAtMs: Long,
+    ) = store.saveSessionToken(serverId, sessionId, token, ttlMs, issuedAtMs)
+}
+
 internal fun tokenDue(nowMs: Long, stamp: TokenStamp): Boolean {
     if (stamp.token.isEmpty()) return true
     if (stamp.ttlMs <= 0L) return false

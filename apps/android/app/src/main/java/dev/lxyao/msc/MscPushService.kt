@@ -78,12 +78,19 @@ class MscPushService : PushService() {
         val store = MscStore(this)
         val endpoint = store.pushEndpoint
         store.pushEndpoint = null
-        val base = store.baseUrl
-        if (endpoint != null && base != null) {
+        if (endpoint != null) {
+            val servers = store.servers()
             scope.launch {
                 val client = MscClient()
-                val token = TokenKeeper(base, store, client).deviceToken() ?: return@launch
-                runCatching { client.unregisterPush(base, token, endpoint) }
+                for (server in servers) {
+                    val keeper = TokenKeeper(
+                        server.baseUrl,
+                        ServerTokenStore(store, server.id),
+                        client,
+                    )
+                    val token = keeper.deviceToken() ?: continue
+                    runCatching { client.unregisterPush(server.baseUrl, token, endpoint) }
+                }
             }
         }
     }
@@ -94,13 +101,24 @@ class MscPushService : PushService() {
     }
 
     private fun register(endpoint: String, store: MscStore) {
-        val base = store.baseUrl ?: return
+        val servers = store.servers()
+        if (servers.isEmpty()) return
         scope.launch {
             val client = MscClient()
-            val token = TokenKeeper(base, store, client).deviceToken() ?: return@launch
-            runCatching { client.registerPush(base, token, endpoint) }
-                .onSuccess { Log.d(TAG, "endpoint registered") }
-                .onFailure { Log.w(TAG, "endpoint registration failed: ${it.javaClass.simpleName}") }
+            for (server in servers) {
+                val keeper = TokenKeeper(
+                    server.baseUrl,
+                    ServerTokenStore(store, server.id),
+                    client,
+                )
+                val token = keeper.deviceToken() ?: continue
+                runCatching { client.registerPush(server.baseUrl, token, endpoint) }
+                    .onSuccess { Log.d(TAG, "endpoint registered: ${server.label}") }
+                    .onFailure {
+                        Log.w(TAG, "endpoint registration failed ${server.label}: "
+                            + it.javaClass.simpleName)
+                    }
+            }
         }
     }
 
