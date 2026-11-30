@@ -939,6 +939,47 @@ test('web inbox renders a group card and opens the managed origin', async (t) =>
     context.stopPolling();
 });
 
+test('managed command envelopes refresh control revisions and omit it from Stop', async () => {
+    const document = makeDocument();
+    const context = vm.createContext({
+        document,
+        location: { origin: 'http://127.0.0.1:1', pathname: '/', hash: '' },
+        history: { replaceState() {} },
+        localStorage: { getItem: () => null, setItem() {} },
+        fetch: async () => { throw new Error('unexpected fetch'); },
+        AbortSignal,
+        URLSearchParams,
+        URL,
+        console,
+        setTimeout,
+        clearTimeout,
+        Number,
+        String,
+        Math,
+        JSON,
+    });
+    vm.runInContext(fs.readFileSync(APP, 'utf8'), context, { filename: APP });
+    const session = {
+        sessionId: 'sess_managed',
+        kind: 'managed',
+        clientToken: 'client-token',
+        controlRevision: 1,
+    };
+    context.applyEvent(session, { seq: 1, type: 'control-changed', revision: 4 });
+    assert.equal(session.controlRevision, 4);
+    const decision = context.commandBody(session, 'permission-decision', {
+        requestId: 'req_1',
+        decision: 'allow',
+        nonce: 'nonce-1',
+        actionFingerprint: 'fp-1',
+    });
+    assert.equal(decision.expectedRevision, 4);
+    assert.equal(decision.payload.nonce, 'nonce-1');
+    assert.equal(decision.payload.actionFingerprint, 'fp-1');
+    const stop = context.commandBody(session, 'stop', {}, { expectedRevision: false });
+    assert.equal(Object.hasOwn(stop, 'expectedRevision'), false);
+});
+
 test('web fallback mints a managed task token and sends envelopes', async (t) => {
     const relay = await createRelay({ port: 0, providers: [FAKE_PROVIDER] });
     const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'msc-web-managed-'));

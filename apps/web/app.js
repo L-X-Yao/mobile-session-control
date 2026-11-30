@@ -387,18 +387,49 @@ function newCommandId() {
 }
 
 // Managed sessions require the versioned envelope; standard sessions keep the
-// flat body they have always used.
-function commandBody(session, type, payload) {
+// flat body they have always used. Stop must omit expectedRevision so it stays
+// available after a control handoff.
+function commandBody(session, type, payload, { expectedRevision = true } = {}) {
     if (session.kind === 'managed') {
-        return {
+        const body = {
             commandId: newCommandId(),
             type,
             relaySessionId: session.sessionId,
             payload,
-            expectedRevision: session.controlRevision,
         };
+        if (expectedRevision) body.expectedRevision = session.controlRevision;
+        return body;
     }
     return { type, ...payload };
+}
+
+async function refreshControlRevision(session) {
+    try {
+        const metadata = await request(`/v1/sessions/${session.sessionId}`, {
+            token: session.clientToken,
+        });
+        const revision = metadata?.control?.revision;
+        if (Number.isSafeInteger(revision)) session.controlRevision = revision;
+    } catch {
+        // The retry will surface the original error if the metadata read fails.
+    }
+}
+
+async function sendWithRevisionRetry(session, path, bodyFactory) {
+    const send = () => request(path, {
+        token: session.clientToken,
+        method: 'POST',
+        body: bodyFactory(),
+    });
+    try {
+        return await send();
+    } catch (error) {
+        if (error.status === 409 && error.message === 'control_revision_stale') {
+            await refreshControlRevision(session);
+            return send();
+        }
+        throw error;
+    }
 }
 
 function messageBody(session, content) {
@@ -1041,6 +1072,16 @@ function idleStatus(session) {
 function applyEvent(session, event) {
     if (!event || typeof event.seq !== 'number') return;
     session.lastSeq = Math.max(session.lastSeq, event.seq);
+    if (event.type === 'control-changed') {
+        if (Number.isSafeInteger(event.revision)) session.controlRevision = event.revision;
+        return;
+    }
+    if (event.type === 'request-status') {
+        // A decision may have been made in another client or expired; refresh
+        // the inbox instead of leaving a stale actionable card.
+        void loadInbox();
+        return;
+    }
     if (event.type === 'assistant-turn-start') {
         session.turnActive = true;
         session.waiting = false;
@@ -1110,6 +1151,7 @@ function applyEvent(session, event) {
         session.lastStatus = label;
         setStatus(label);
         setApprovalBadge(false);
+        void loadInbox();
     }
 }
 
@@ -1138,7 +1180,7 @@ function renderApproval(session, event, interactive = true) {
         button.textContent = decision === 'allow' ? '允许' : '拒绝';
         button.disabled = !interactive;
         button.addEventListener('click', () => {
-            void decide(session, event.requestId, decision, actions);
+            void decide(session, event, decision, actions);
         });
         actions.appendChild(button);
     }
@@ -1257,11 +1299,11 @@ async function submitAnswer(session, requestId, groups, controls) {
     }
     for (const control of controls) control.disabled = true;
     try {
-        await request(`/v1/sessions/${session.sessionId}/commands`, {
-            token: session.clientToken,
-            method: 'POST',
-            body: commandBody(session, 'question-answer', { requestId, answers }),
-        });
+        await sendWithRevisionRetry(
+            session,
+            `/v1/sessions/${session.sessionId}/commands`,
+            () => commandBody(session, 'question-answer', { requestId, answers }),
+        );
         session.pendingPermission = null;
         session.pendingRequestId = null;
         session.pendingKind = null;
@@ -1300,15 +1342,21 @@ async function submitAnswer(session, requestId, groups, controls) {
     }
 }
 
-async function decide(session, requestId, decision, actions) {
+async function decide(session, event, decision, actions) {
     if (!active || active !== session || session.closed) return;
+    const requestId = event.requestId;
     for (const button of actions.querySelectorAll('button')) button.disabled = true;
+    const payload = { requestId, decision };
+    if (event.nonce !== undefined) payload.nonce = event.nonce;
+    if (event.actionFingerprint !== undefined) {
+        payload.actionFingerprint = event.actionFingerprint;
+    }
     try {
-        await request(`/v1/sessions/${session.sessionId}/commands`, {
-            token: session.clientToken,
-            method: 'POST',
-            body: commandBody(session, 'permission-decision', { requestId, decision }),
-        });
+        await sendWithRevisionRetry(
+            session,
+            `/v1/sessions/${session.sessionId}/commands`,
+            () => commandBody(session, 'permission-decision', payload),
+        );
         session.pendingPermission = null;
         session.pendingRequestId = null;
         session.pendingKind = null;
@@ -1345,11 +1393,11 @@ async function stopTurn() {
     stopButton.disabled = true;
     setStatus('停止中');
     try {
-        await request(`/v1/sessions/${session.sessionId}/commands`, {
-            token: session.clientToken,
-            method: 'POST',
-            body: commandBody(session, 'stop', {}),
-        });
+        await sendWithRevisionRetry(
+            session,
+            `/v1/sessions/${session.sessionId}/commands`,
+            () => commandBody(session, 'stop', {}, { expectedRevision: false }),
+        );
     } catch (error) {
         if (active !== session) return;
         if (error.status === 404) {
@@ -1421,11 +1469,11 @@ async function sendMessage() {
     session.waiting = true;
     setStatus('等待回复');
     try {
-        await request(`/v1/sessions/${session.sessionId}/messages`, {
-            token: session.clientToken,
-            method: 'POST',
-            body: messageBody(session, content),
-        });
+        await sendWithRevisionRetry(
+            session,
+            `/v1/sessions/${session.sessionId}/messages`,
+            () => messageBody(session, content),
+        );
     } catch (error) {
         if (active !== session) return;
         session.waiting = false;
