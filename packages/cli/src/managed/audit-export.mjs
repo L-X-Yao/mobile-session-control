@@ -17,7 +17,12 @@ const SENSITIVE_KEYS = new Set([
     'token', 'tokenhash', 'secret', 'password', 'authorization', 'apikey',
     'privatekey', 'keyfile', 'keyenv', 'grouptoken', 'hooktoken',
     'clienttoken', 'workertoken', 'pairingcode', 'refreshtoken',
-    'accesstoken', 'statekeyfile', 'nonce',
+    'accesstoken', 'clientsecret', 'statekeyfile', 'nonce', 'cookie',
+    'setcookie',
+]);
+const TOKEN_COUNTERS = new Set([
+    'inputtokens', 'outputtokens', 'cachereadinputtokens',
+    'cachecreationinputtokens', 'totaltokens',
 ]);
 
 function fail(code) {
@@ -27,7 +32,12 @@ function fail(code) {
 }
 
 function sensitiveKey(key) {
-    return SENSITIVE_KEYS.has(String(key).toLowerCase());
+    const normalized = String(key).replace(/[^a-z0-9]/gi, '').toLowerCase();
+    if (TOKEN_COUNTERS.has(normalized)) return false;
+    if (SENSITIVE_KEYS.has(normalized)) return true;
+    return ['token', 'secret', 'password', 'apikey', 'privatekey', 'keyfile',
+        'keyenv', 'pairingcode', 'nonce', 'authorization', 'credential', 'cookie']
+        .some((part) => normalized.includes(part));
 }
 
 function redactString(value, { home, stateHome }) {
@@ -40,7 +50,7 @@ function redactString(value, { home, stateHome }) {
     }
     text = text.replace(/\bBearer\s+[^\s"']+/gi, 'Bearer [REDACTED]');
     text = text.replace(/\bsk-[A-Za-z0-9_-]{16,}\b/g, '[REDACTED_KEY]');
-    text = text.replace(/\b[a-f0-9]{64}\b/gi, '[REDACTED_TOKEN]');
+    text = text.replace(/\b[a-f0-9]{32,64}\b/gi, '[REDACTED_TOKEN]');
     text = text.replace(/(https?:\/\/)[^/\s@]+@/gi, '$1[REDACTED]@');
     text = text.replace(/([?&](?:token|key|secret|password)=)[^&\s"']+/gi, '$1[REDACTED]');
     if (text.length > MAX_STRING) {
@@ -248,6 +258,20 @@ function insideStateHome(stateHome, target) {
     return relative === '' || (!relative.startsWith('..') && !path.isAbsolute(relative));
 }
 
+function nearestExistingAncestor(target) {
+    let current = target;
+    while (true) {
+        try {
+            return fs.realpathSync(current);
+        } catch (error) {
+            if (error.code !== 'ENOENT') throw error;
+            const parent = path.dirname(current);
+            if (parent === current) fail('AUDIT_OUTPUT_OUTSIDE_STATE');
+            current = parent;
+        }
+    }
+}
+
 function prepareOutput(stateHome, out, extension, now) {
     fs.mkdirSync(stateHome, { recursive: true, mode: 0o700 });
     const stateStat = fs.statSync(stateHome);
@@ -264,6 +288,9 @@ function prepareOutput(stateHome, out, extension, now) {
     if (!insideStateHome(realState, target)) fail('AUDIT_OUTPUT_OUTSIDE_STATE');
     const dir = path.dirname(target);
     if (!insideStateHome(realState, dir)) fail('AUDIT_OUTPUT_OUTSIDE_STATE');
+    if (!insideStateHome(realState, nearestExistingAncestor(dir))) {
+        fail('AUDIT_OUTPUT_OUTSIDE_STATE');
+    }
     fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
     const realDir = fs.realpathSync(dir);
     if (!insideStateHome(realState, realDir)) fail('AUDIT_OUTPUT_OUTSIDE_STATE');

@@ -77,9 +77,14 @@ test('audit export redacts credentials, tokens and home paths', async (t) => {
             provider: 'deepseek',
             event: {
                 type: 'assistant-message',
-                content: `Bearer ${env.secret} at ${os.homedir()}/private and ${env.secret}`,
+                content: `Bearer ${env.secret} at ${os.homedir()}/private and ${env.secret} `
+                    + 'f'.repeat(48),
                 inputTokens: 7,
                 token: 'do-not-export',
+                api_key: 'api-key-value',
+                client_secret: 'client-secret-value',
+                access_token: 'access-token-value',
+                sessionToken: 'session-token-value',
             },
         }),
         '{"broken":',
@@ -104,6 +109,11 @@ test('audit export redacts credentials, tokens and home paths', async (t) => {
     assert.equal(serialized.includes(env.secret), false);
     assert.equal(serialized.includes(os.homedir()), false);
     assert.equal(serialized.includes('do-not-export'), false);
+    assert.equal(serialized.includes('f'.repeat(48)), false);
+    assert.equal(serialized.includes('api-key-value'), false);
+    assert.equal(serialized.includes('client-secret-value'), false);
+    assert.equal(serialized.includes('access-token-value'), false);
+    assert.equal(serialized.includes('session-token-value'), false);
     assert.equal(serialized.includes(createdGroupToken(env)), false);
     assert.match(serialized, /\[REDACTED/);
 });
@@ -158,6 +168,19 @@ test('audit export rejects unsafe output and event log paths', async (t) => {
         () => writeAuditExport({ stateHome: env.stateHome, eventLog, out: link }),
         (error) => error.code === 'AUDIT_OUTPUT_SYMLINK',
     );
+    const outsideDir = path.join(env.tmp, 'outside-dir');
+    fs.mkdirSync(outsideDir, { mode: 0o700 });
+    const linkedDir = path.join(exportsDir, 'linked');
+    fs.symlinkSync(outsideDir, linkedDir, 'dir');
+    assert.throws(
+        () => writeAuditExport({
+            stateHome: env.stateHome,
+            eventLog,
+            out: path.join(linkedDir, 'nested', 'audit.json'),
+        }),
+        (error) => error.code === 'AUDIT_OUTPUT_OUTSIDE_STATE',
+    );
+    assert.equal(fs.existsSync(path.join(outsideDir, 'nested')), false);
     fs.chmodSync(eventLog, 0o644);
     assert.throws(
         () => buildAuditExport({ stateHome: env.stateHome, eventLog }),
@@ -191,6 +214,10 @@ test('sanitizeAuditValue keeps token counters but redacts token values', () => {
         inputTokens: 3,
         outputTokens: 4,
         nested: { groupToken: 'secret', nonce: 'n' },
+        api_key: 'a',
+        client_secret: 'b',
+        access_token: 'c',
+        sessionToken: 'd',
         text: `Bearer abc and ${SECRET_SHAPE}`,
     });
     assert.equal(value.token, '[REDACTED]');
@@ -198,6 +225,10 @@ test('sanitizeAuditValue keeps token counters but redacts token values', () => {
     assert.equal(value.outputTokens, 4);
     assert.equal(value.nested.groupToken, '[REDACTED]');
     assert.equal(value.nested.nonce, '[REDACTED]');
+    assert.equal(value.api_key, '[REDACTED]');
+    assert.equal(value.client_secret, '[REDACTED]');
+    assert.equal(value.access_token, '[REDACTED]');
+    assert.equal(value.sessionToken, '[REDACTED]');
     assert.match(value.text, /Bearer \[REDACTED\]/);
     assert.equal(value.text.includes(SECRET_SHAPE), false);
 });
