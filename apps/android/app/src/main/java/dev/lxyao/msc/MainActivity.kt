@@ -733,7 +733,7 @@ private fun ChatScreen(state: UiState, model: MscViewModel) {
                 .padding(horizontal = 12.dp, vertical = 8.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            items(state.events) { event ->
+            items(visibleChatEvents(state.events)) { event ->
                 when (event.type) {
                     "local-user-message", "user-message" -> Bubble(event.content.orEmpty(), true)
                     "assistant-message" -> Bubble(event.content.orEmpty(), false)
