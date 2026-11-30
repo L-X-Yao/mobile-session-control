@@ -42,6 +42,7 @@ let active = null;
 let pairing = false;
 let openAttempts = 0;
 let sessionCatalog = [];
+let inboxRefreshTimer = null;
 
 function storageGet(key) {
     try { return localStorage.getItem(key); } catch { return null; }
@@ -748,6 +749,16 @@ function renderInbox(items) {
     }
 }
 
+// Replaying a long history can contain many turn-end/request-status events.
+// Coalesce those into one inbox refresh instead of one request per event.
+function scheduleInboxRefresh() {
+    if (inboxRefreshTimer !== null) return;
+    inboxRefreshTimer = setTimeout(() => {
+        inboxRefreshTimer = null;
+        void loadInbox();
+    }, 200);
+}
+
 async function loadInbox() {
     if (!deviceToken) return;
     try {
@@ -1079,7 +1090,7 @@ function applyEvent(session, event) {
     if (event.type === 'request-status') {
         // A decision may have been made in another client or expired; refresh
         // the inbox instead of leaving a stale actionable card.
-        void loadInbox();
+        scheduleInboxRefresh();
         return;
     }
     if (event.type === 'assistant-turn-start') {
@@ -1115,7 +1126,7 @@ function applyEvent(session, event) {
             });
         }
         renderQuestion(session, event, interactive);
-        void loadInbox();
+        scheduleInboxRefresh();
         return;
     }
     if (event.type === 'permission-request') {
@@ -1134,7 +1145,7 @@ function applyEvent(session, event) {
             notifyApproval(event);
         }
         renderApproval(session, event, interactive);
-        void loadInbox();
+        scheduleInboxRefresh();
         return;
     }
     if (event.type === 'turn-end') {
@@ -1151,7 +1162,7 @@ function applyEvent(session, event) {
         session.lastStatus = label;
         setStatus(label);
         setApprovalBadge(false);
-        void loadInbox();
+        scheduleInboxRefresh();
     }
 }
 

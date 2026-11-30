@@ -939,6 +939,58 @@ test('web inbox renders a group card and opens the managed origin', async (t) =>
     context.stopPolling();
 });
 
+test('history replay coalesces inbox refreshes', async () => {
+    const document = makeDocument();
+    let inboxCalls = 0;
+    const fetchImpl = async (url) => {
+        const path = new URL(url).pathname;
+        if (path === '/v1/providers') return jsonResponse({ providers: [], tokenTtlMs: 0 });
+        if (path === '/v1/sessions') return jsonResponse({ sessions: [], tokenTtlMs: 0 });
+        if (path === '/v1/inbox') {
+            inboxCalls += 1;
+            return jsonResponse({ items: [], tokenTtlMs: 0 });
+        }
+        throw new Error(`unexpected ${path}`);
+    };
+    const context = vm.createContext({
+        document,
+        location: { origin: 'http://127.0.0.1:1', pathname: '/', hash: '' },
+        history: { replaceState() {} },
+        localStorage: { getItem: () => 'pair-token', setItem() {} },
+        fetch: fetchImpl,
+        AbortSignal,
+        URLSearchParams,
+        URL,
+        console,
+        setTimeout,
+        clearTimeout,
+        Number,
+        String,
+        Math,
+        JSON,
+    });
+    vm.runInContext(fs.readFileSync(APP, 'utf8'), context, { filename: APP });
+    await waitFor(() => inboxCalls >= 1);
+    const before = inboxCalls;
+    const session = {
+        lastSeq: 0,
+        turnActive: true,
+        waiting: false,
+        pendingPermission: null,
+        pendingRequestId: null,
+        pendingKind: null,
+        assistantNode: null,
+        answered: new Set(),
+    };
+    for (let index = 1; index <= 200; index += 1) {
+        context.applyEvent(session, {
+            seq: index, type: 'turn-end', status: 'completed',
+        });
+    }
+    await new Promise((resolve) => setTimeout(resolve, 350));
+    assert.equal(inboxCalls - before, 1);
+});
+
 test('managed command envelopes refresh control revisions and omit it from Stop', async () => {
     const document = makeDocument();
     const context = vm.createContext({
