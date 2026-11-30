@@ -20,6 +20,9 @@ const TRANSCRIPT_USAGE_FIELDS = {
     cacheReadInputTokens: 'cache_read_input_tokens',
     cacheCreationInputTokens: 'cache_creation_input_tokens',
 };
+// Keep this equal to the relay's MAX_USAGE_TOKENS. An oversized or malformed
+// usage object is ignored without dropping the transcript event itself.
+const MAX_TRANSCRIPT_USAGE_TOKENS = 1_000_000_000_000;
 
 function transcriptUsage(message) {
     const raw = message?.usage;
@@ -28,7 +31,8 @@ function transcriptUsage(message) {
     let any = false;
     for (const [field, source] of Object.entries(TRANSCRIPT_USAGE_FIELDS)) {
         if (raw[source] === undefined) continue;
-        if (!Number.isSafeInteger(raw[source]) || raw[source] < 0) return null;
+        if (!Number.isSafeInteger(raw[source]) || raw[source] < 0
+            || raw[source] > MAX_TRANSCRIPT_USAGE_TOKENS) return null;
         usage[field] = raw[source];
         any = true;
     }

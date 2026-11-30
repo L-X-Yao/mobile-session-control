@@ -3403,15 +3403,16 @@ export async function createRelay({
             session.managedState = body.status === 'completed' ? 'completed' : 'failed';
             session.managedUpdatedAt = new Date().toISOString();
         }
-        if (body.model !== undefined) {
-            if (!isText(body.model, 128)) return null;
+        if (body.model !== undefined && isText(body.model, 128)) {
             event.model = body.model;
         }
-        if (body.usage !== undefined) {
-            if (!validUsage(body.usage)) return null;
+        // Managed transcript events are internal and must not be lost because
+        // one optional usage field is malformed: drop the usage, keep the text,
+        // turn-end and command-execution semantics.
+        if (body.usage !== undefined && validUsage(body.usage)) {
             event.usage = { ...body.usage };
             addUsage(session.usage, body.usage);
-            const model = body.model || session.managedModel
+            const model = event.model || session.managedModel
                 || session.provider?.model || 'unknown';
             session.usageByModel[model] ||= emptyUsage();
             addUsage(session.usageByModel[model], body.usage);

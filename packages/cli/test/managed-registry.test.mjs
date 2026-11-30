@@ -254,4 +254,27 @@ test('registry forwards transcript token usage without double counting tool-only
     assert.equal(messages[0].model, 'deepseek-flash[1m]');
     const turnEnd = session.events.find((event) => event.type === 'turn-end');
     assert.equal(turnEnd.usage.inputTokens, 7);
+
+    // An oversized usage field must not drop the transcript text or turn-end.
+    fs.appendFileSync(transcript, [
+        JSON.stringify({
+            type: 'assistant',
+            message: {
+                model: 'deepseek-flash[1m]',
+                content: [{ type: 'text', text: 'text after oversized usage' }],
+                usage: { cache_read_input_tokens: 1_000_000_001_001 },
+            },
+        }),
+        JSON.stringify({ type: 'system', subtype: 'turn_duration' }),
+    ].join('\n') + '\n');
+    await registry.scan();
+    assert.equal(session.usage.calls, 2);
+    assert.equal(session.usage.inputTokens, 19);
+    const texts = session.events
+        .filter((event) => event.type === 'assistant-message')
+        .map((event) => event.content);
+    assert.ok(texts.includes('text after oversized usage'));
+    const turns = session.events.filter((event) => event.type === 'turn-end');
+    assert.ok(turns.length >= 2);
+    assert.equal(turns.at(-1).usage, undefined);
 });

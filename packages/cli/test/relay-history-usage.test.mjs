@@ -242,6 +242,37 @@ test('history lists, searches and details retained sessions without tokens', asy
     assert.equal(unauthorized.status, 401);
 });
 
+test('managed events drop only invalid usage, not the transcript event', async (t) => {
+    const relay = await createRelay({ port: 0, providers: PROVIDERS });
+    t.after(() => relay.close());
+    const pairToken = await pair(relay);
+    const session = await createSession(relay, pairToken);
+
+    let result = relay.appendManagedEvent(session.sessionId, {
+        type: 'assistant-message',
+        content: 'text must survive',
+        eventId: 'managed-oversized-1',
+        usage: { cacheReadInputTokens: 1_000_000_001_001 },
+    });
+    assert.ok(result);
+    result = relay.appendManagedEvent(session.sessionId, {
+        type: 'turn-end',
+        status: 'completed',
+        eventId: 'managed-oversized-2',
+        usage: { inputTokens: 1_000_000_001_001 },
+    });
+    assert.ok(result);
+    const stored = relay.sessions.get(session.sessionId);
+    assert.equal(stored.usage.calls, 0);
+    const messageSeq = stored.eventsById.get('managed-oversized-1');
+    assert.equal(stored.events.find((event) => event.seq === messageSeq)?.content,
+        'text must survive');
+    const turnEnd = stored.events.find((event) => event.type === 'turn-end'
+        && event.seq === result.seq);
+    assert.equal(turnEnd.status, 'completed');
+    assert.equal(turnEnd.usage, undefined);
+});
+
 test('history and usage require a pair or manager token', async (t) => {
     const relay = await createRelay({ port: 0, providers: PROVIDERS });
     t.after(() => relay.close());
