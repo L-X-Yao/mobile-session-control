@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { packetHash } from '../../../scripts/review-packet-lib.mjs';
+import { packetHash, sha256 } from '../../../scripts/review-packet-lib.mjs';
 
 const REVIEW = fileURLToPath(new URL('../../../scripts/review-packet.mjs', import.meta.url));
 const REVIEW_LIB = fileURLToPath(
@@ -272,7 +272,28 @@ test('review ledger rejects tampering, provisional PASS and unfounded fixes', ()
             ['--file', path.join(files, 'provisional-ledger.jsonl')],
         );
         assert.equal(provisionalAppend.status, 2);
-        assert.match(provisionalAppend.stderr, /provisional packet/);
+        assert.match(
+            provisionalAppend.stderr,
+            /PASS requires a committed base range|provisional packet/,
+        );
+
+        const forgedClean = {
+            ...provisional,
+            worktree: 'clean',
+            worktree_hash: 'clean',
+        };
+        forgedClean.packet_hash = packetHash(forgedClean);
+        const forgedCleanFile = writeJson(files, 'forged-clean.json', forgedClean);
+        const forgedCleanVerdict = writeJson(
+            files, 'forged-clean-verdict.json',
+            verdictFor({ ...forgedClean, packet_hash: forgedClean.packet_hash }),
+        );
+        const forgedCleanAppend = append(
+            dir, forgedCleanFile, forgedCleanVerdict,
+            ['--file', path.join(files, 'forged-clean-ledger.jsonl')],
+        );
+        assert.equal(forgedCleanAppend.status, 2);
+        assert.match(forgedCleanAppend.stderr, /worktree does not match git status/);
         fs.unlinkSync(path.join(dir, 'dirty.txt'));
 
         fs.writeFileSync(path.join(dir, 'fail.txt'), 'fail\n');
@@ -383,6 +404,52 @@ test('review ledger rejects tampering, provisional PASS and unfounded fixes', ()
         assert.equal(malformedAppend.status, 2);
         assert.doesNotMatch(malformedAppend.stderr, /FAKE_SECRET/);
         assert.doesNotMatch(malformedAppend.stderr, /malformed\.json/);
+
+        const forgedFiles = {
+            ...packet,
+            changed_files: [],
+            sensitive_paths: [],
+        };
+        forgedFiles.packet_hash = packetHash(forgedFiles);
+        const forgedFilesFile = writeJson(files, 'forged-files.json', forgedFiles);
+        const forgedFilesVerdict = writeJson(
+            files, 'forged-files-verdict.json',
+            verdictFor({ ...forgedFiles, packet_hash: forgedFiles.packet_hash }),
+        );
+        const forgedFilesAppend = append(dir, forgedFilesFile, forgedFilesVerdict);
+        assert.equal(forgedFilesAppend.status, 2);
+        assert.match(forgedFilesAppend.stderr, /changed_files does not match git/);
+
+        const emptyTree = git('hash-object', '-t', 'tree', '-w', '/dev/null');
+        const unrelatedRoot = git('commit-tree', emptyTree, '-m', 'unrelated');
+        const rootDiff = spawnSync(
+            'git', ['diff', '--binary', '--full-index', unrelatedRoot, packet.head_sha],
+            { cwd: dir, encoding: 'utf8' },
+        );
+        assert.equal(rootDiff.status, 0, rootDiff.stderr);
+        const forgedBase = {
+            ...packet,
+            merge_base: unrelatedRoot,
+            base_tree: emptyTree,
+            diff_sha256: sha256(rootDiff.stdout),
+        };
+        forgedBase.packet_hash = packetHash(forgedBase);
+        const forgedBaseFile = writeJson(files, 'forged-base.json', forgedBase);
+        const forgedBaseVerdict = writeJson(
+            files, 'forged-base-verdict.json',
+            verdictFor({ ...forgedBase, packet_hash: forgedBase.packet_hash }),
+        );
+        const forgedBaseAppend = append(dir, forgedBaseFile, forgedBaseVerdict);
+        assert.equal(forgedBaseAppend.status, 2);
+        assert.match(forgedBaseAppend.stderr, /merge_base is not an ancestor/);
+
+        const nullFinding = writeJson(files, 'null-finding.json', verdictFor(packet, {
+            findings: [null],
+        }));
+        const nullFindingAppend = append(dir, packetFile, nullFinding);
+        assert.equal(nullFindingAppend.status, 2);
+        assert.match(nullFindingAppend.stderr, /finding\[0\] must be an object/);
+        assert.doesNotMatch(nullFindingAppend.stderr, /TypeError/);
     } finally {
         fs.rmSync(dir, { recursive: true, force: true });
         fs.rmSync(files, { recursive: true, force: true });

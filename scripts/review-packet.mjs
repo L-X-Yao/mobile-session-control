@@ -94,20 +94,30 @@ if (baseRef) {
     }
     diffOutput = diff.stdout;
     diffSha = sha256(diffOutput);
-    const names = git(['diff', '--name-only', '-z', mergeBase, headSha]);
+    const names = git(['diff', '--name-only', '--no-renames', '-z', mergeBase, headSha]);
     if (names.status !== 0) {
         process.stderr.write('FAIL review packet: git diff names\n');
         process.exit(names.status || 1);
     }
-    files = names.stdout.split('\0').filter(Boolean);
+    files = names.stdout.split('\0').filter(Boolean).sort();
     worktreeState = 'clean';
     worktreeHash = 'refs-frozen';
 } else {
-    files = status.length === 0 ? [] : status.split('\n').map((line) => {
-        const raw = line.slice(3);
-        const rename = raw.includes(' -> ') ? raw.split(' -> ').at(-1) : raw;
-        return rename.replace(/^"|"$/g, '');
-    });
+    const trackedNames = git(['diff', '--name-only', '--no-renames', '-z', 'HEAD']);
+    if (trackedNames.status !== 0) {
+        process.stderr.write('FAIL review packet: git diff names\n');
+        process.exit(trackedNames.status || 1);
+    }
+    const untracked = git(['ls-files', '--others', '--exclude-standard', '-z']);
+    if (untracked.status !== 0) {
+        process.stderr.write('FAIL review packet: git ls-files\n');
+        process.exit(untracked.status || 1);
+    }
+    const untrackedFiles = untracked.stdout.split('\0').filter(Boolean).sort();
+    files = [...new Set([
+        ...trackedNames.stdout.split('\0').filter(Boolean),
+        ...untrackedFiles,
+    ])].sort();
     // --binary includes payloads for tracked binary files, which plain diff
     // reduces to "Binary files differ"; --full-index pins both blob ids.
     const diff = spawnSync(
@@ -125,12 +135,7 @@ if (baseRef) {
         hash.update(diffOutput);
         // `git diff HEAD` omits untracked files; include their paths and contents
         // so a review cannot pin a packet that silently misses new files.
-        const untracked = git(['ls-files', '--others', '--exclude-standard', '-z']);
-        if (untracked.status !== 0) {
-            process.stderr.write('FAIL review packet: git ls-files\n');
-            process.exit(untracked.status || 1);
-        }
-        for (const file of untracked.stdout.split('\0').filter(Boolean)) {
+        for (const file of untrackedFiles) {
             const full = path.join(ROOT, file);
             let stat;
             try {
@@ -165,21 +170,28 @@ if (baseRef) {
 }
 const blocked = files.filter((file) => blockedStagedFile(file));
 if (blocked.length > 0) {
-    fail(`private or runtime path in review packet: ${blocked.join(', ')}`);
+    fail('private or runtime path in review packet');
 }
 const sensitive = files.filter(isSensitive);
 
 let brief = null;
 if (briefArg) {
     const full = path.resolve(ROOT, briefArg);
+    const relative = path.relative(ROOT, full);
+    if (!relative || relative.startsWith('..') || path.isAbsolute(relative)) {
+        fail('brief must be inside the repository');
+    }
+    if (blockedStagedFile(relative)) {
+        fail('brief points at a private or runtime path');
+    }
     let content;
     try {
         content = fs.readFileSync(full);
-    } catch (error) {
-        fail(`cannot read brief: ${error.message}`);
+    } catch {
+        fail('cannot read brief');
     }
     brief = {
-        path: path.relative(ROOT, full) || path.basename(full),
+        path: relative,
         sha256: sha256(content),
     };
 }

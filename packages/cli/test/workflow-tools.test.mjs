@@ -162,6 +162,29 @@ test('review packet pins a committed branch to a clean base diff', () => {
         ], { cwd: dir, encoding: 'utf8' });
         assert.equal(privatePacket.status, 2);
         assert.match(privatePacket.stderr, /private or runtime path/);
+        assert.doesNotMatch(privatePacket.stderr, /\.local/);
+
+        git('rm', '--cached', '.local/private.json');
+        fs.unlinkSync(path.join(dir, '.local', 'private.json'));
+        fs.writeFileSync(path.join(dir, '.local', 'foo'), 'x\n');
+        git('add', '.local/foo');
+        git('commit', '-m', 'private base');
+        git('mv', '.local/foo', 'bar');
+        const renamePacket = spawnSync(process.execPath, [
+            path.join(dir, 'scripts', 'review-packet.mjs'), '--json',
+            '--task-id', 'msc-test-rename',
+        ], { cwd: dir, encoding: 'utf8' });
+        assert.equal(renamePacket.status, 2);
+        assert.match(renamePacket.stderr, /private or runtime path/);
+        assert.doesNotMatch(renamePacket.stderr, /\.local/);
+
+        fs.writeFileSync(path.join(dir, '.local', 'brief.md'), 'brief\n');
+        const briefPacket = spawnSync(process.execPath, [
+            path.join(dir, 'scripts', 'review-packet.mjs'), '--json',
+            '--brief', '.local/brief.md', '--task-id', 'msc-test-brief',
+        ], { cwd: dir, encoding: 'utf8' });
+        assert.equal(briefPacket.status, 2);
+        assert.doesNotMatch(briefPacket.stderr, /\.local/);
     } finally {
         fs.rmSync(dir, { recursive: true, force: true });
         if (outDir) fs.rmSync(outDir, { recursive: true, force: true });

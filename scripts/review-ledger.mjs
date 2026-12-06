@@ -7,6 +7,7 @@ import { spawnSync } from 'node:child_process';
 import { parseArgs } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import { canonical, loadJson, packetHash, sha256 } from './review-packet-lib.mjs';
+import { blockedStagedFile, isSensitive } from './workflow-rules.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const ALLOWED_VERDICTS = new Set(['PASS', 'WARN', 'FAIL', 'NO_GO', 'NO_DATA', 'STALE']);
@@ -57,6 +58,25 @@ function requireObject(sha, type, label) {
 
 function isAncestor(ancestor, descendant) {
     return git(['merge-base', '--is-ancestor', ancestor, descendant]).status === 0;
+}
+
+function changedFilesFromGit(packet) {
+    if (packet.merge_base !== null) {
+        const names = git([
+            'diff', '--name-only', '--no-renames', '-z',
+            packet.merge_base, packet.head_sha,
+        ]);
+        if (names.status !== 0) fail('packet changed files could not be recomputed');
+        return names.stdout.split('\0').filter(Boolean).sort();
+    }
+    const tracked = git(['diff', '--name-only', '--no-renames', '-z', 'HEAD']);
+    if (tracked.status !== 0) fail('packet changed files could not be recomputed');
+    const untracked = git(['ls-files', '--others', '--exclude-standard', '-z']);
+    if (untracked.status !== 0) fail('packet untracked files could not be recomputed');
+    return [...new Set([
+        ...tracked.stdout.split('\0').filter(Boolean),
+        ...untracked.stdout.split('\0').filter(Boolean),
+    ])].sort();
 }
 
 function defaultLedgerFile() {
@@ -238,6 +258,9 @@ function validate(packet, verdict, storedHash) {
     }
     if (packet.merge_base !== null) {
         requireObject(packet.merge_base, 'commit', 'packet merge_base');
+        if (!isAncestor(packet.merge_base, packet.head_sha)) {
+            fail('packet merge_base is not an ancestor of head_sha');
+        }
         if (gitText(['rev-parse', `${packet.merge_base}^{tree}`], 'packet base tree')
             !== packet.base_tree) {
             fail('packet base_tree does not match merge_base');
@@ -259,6 +282,21 @@ function validate(packet, verdict, storedHash) {
     }
     if (!['code', 'evidence'].includes(packet.review_kind)) {
         fail(`unsupported packet review_kind: ${String(packet.review_kind)}`);
+    }
+    const expectedFiles = changedFilesFromGit(packet);
+    if (!Array.isArray(packet.changed_files)) fail('packet changed_files must be an array');
+    const actualFiles = [...packet.changed_files].sort();
+    if (JSON.stringify(actualFiles) !== JSON.stringify(expectedFiles)) {
+        fail('packet changed_files does not match git');
+    }
+    if (!Array.isArray(packet.sensitive_paths)) fail('packet sensitive_paths must be an array');
+    const expectedSensitive = expectedFiles.filter(isSensitive).sort();
+    const actualSensitive = [...packet.sensitive_paths].sort();
+    if (JSON.stringify(actualSensitive) !== JSON.stringify(expectedSensitive)) {
+        fail('packet sensitive_paths does not match the path rule');
+    }
+    if (expectedFiles.some((file) => blockedStagedFile(file))) {
+        fail('packet contains a private or runtime path');
     }
 
     if (verdict.schema !== 'review-verdict/2') {
@@ -285,11 +323,25 @@ function validate(packet, verdict, storedHash) {
         fail(`verdict '${verdict.verdict}' is not allowed`);
     }
     if (!Array.isArray(verdict.findings)) fail('verdict findings must be an array');
+    const status = git(['status', '--porcelain']);
+    if (status.status !== 0) fail('packet worktree state could not be read');
+    const dirty = status.stdout.trim().length > 0;
+    if (packet.merge_base === null) {
+        if (packet.worktree !== (dirty ? 'provisional' : 'clean')) {
+            fail('packet worktree does not match git status');
+        }
+        if (verdict.verdict === 'PASS') fail('PASS requires a committed base range');
+    } else if (packet.worktree !== 'clean') {
+        fail('committed packet must be clean');
+    }
     if (verdict.verdict === 'PASS' && packet.worktree === 'provisional') {
         fail('PASS is not allowed for a provisional packet');
     }
     for (let index = 0; index < verdict.findings.length; index += 1) {
         const finding = verdict.findings[index];
+        if (!finding || typeof finding !== 'object' || Array.isArray(finding)) {
+            fail(`finding[${index}] must be an object`);
+        }
         for (const key of ['id', 'severity', 'file', 'evidence']) {
             if (!finding[key]) fail(`finding[${index}] missing ${key}`);
         }
