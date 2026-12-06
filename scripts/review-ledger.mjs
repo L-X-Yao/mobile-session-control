@@ -267,6 +267,13 @@ function checkTestLog(packet) {
     const hash = sha256(content);
     if (hash !== test.log_sha256) fail('test log hash does not match');
     if (hash !== packet.gate.sha) fail('test log does not match the gate sha');
+    const text = content.toString('utf8');
+    const pass = text.match(/^OK cli tests \((\d+)\)$/m);
+    if (!pass) fail('test log is missing the CLI test count');
+    if (Number(pass[1]) !== test.passed) fail('test log count does not match');
+    if (!/^OK all offline checks$/m.test(text)) {
+        fail('test log is missing the offline success marker');
+    }
 }
 
 function validateGate(packet) {

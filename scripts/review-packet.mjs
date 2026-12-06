@@ -270,8 +270,12 @@ if (withTests) {
         }
         fail('tests failed', verify.status || 1);
     }
-    const pass = `${testStdout}${testStderr}`.match(/^OK cli tests \((\d+)\)$/m);
+    const testLog = `${testStdout}${testStderr}`;
+    const pass = testLog.match(/^OK cli tests \((\d+)\)$/m);
     if (!pass) fail('cannot parse the CLI test count', 1);
+    if (!/^OK all offline checks$/m.test(testLog)) {
+        fail('offline checks did not report success', 1);
+    }
     testEvidence = {
         command: 'node scripts/verify.mjs',
         exit_code: verify.status,

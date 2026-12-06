@@ -512,12 +512,9 @@ test('review freeze reruns the gate instead of trusting a forged log', () => {
         forged.packet_hash = packetHash(forged);
         const packetFile = writeJson(files, 'forged-gate-packet.json', forged);
         const verdictFile = writeJson(files, 'forged-gate-verdict.json', verdictFor(forged));
-        assert.equal(appendVerdict(dir, packetFile, verdictFile).status, 0);
-        const blocked = runFreeze(
-            dir, ['check-push'], pushLine('refs/heads/feature', forged.head_sha),
-        );
-        assert.equal(blocked.status, 2);
-        assert.match(blocked.stderr, /push blocked/);
+        const forgedAppend = appendVerdict(dir, packetFile, verdictFile);
+        assert.equal(forgedAppend.status, 2);
+        assert.match(forgedAppend.stderr, /test log/);
     } finally {
         fs.rmSync(dir, { recursive: true, force: true });
         fs.rmSync(files, { recursive: true, force: true });
@@ -601,12 +598,9 @@ test('review freeze requires an anchored positive test summary', () => {
         );
         const packetFile = writeJson(files, 'packet.json', packet);
         const verdictFile = writeJson(files, 'verdict.json', verdictFor(packet));
-        assert.equal(appendVerdict(dir, packetFile, verdictFile).status, 0);
-        const blocked = runFreeze(
-            dir, ['check-push'], pushLine('refs/heads/feature', packet.head_sha),
-        );
-        assert.equal(blocked.status, 2);
-        assert.match(blocked.stderr, /push blocked/);
+        const notOkAppend = appendVerdict(dir, packetFile, verdictFile);
+        assert.equal(notOkAppend.status, 2);
+        assert.match(notOkAppend.stderr, /CLI test count/);
 
         const bare = {
             ...packet,
@@ -618,6 +612,19 @@ test('review freeze requires an anchored positive test summary', () => {
         const bareAppend = appendVerdict(dir, bareFile, bareVerdict);
         assert.equal(bareAppend.status, 2);
         assert.match(bareAppend.stderr, /test passed count/);
+
+        const offline = withGate(
+            packetFixture(dir),
+            files,
+            'OK cli tests (1)\nNOT OK all offline checks\n',
+        );
+        const offlineFile = writeJson(files, 'offline.json', offline);
+        const offlineVerdict = writeJson(
+            files, 'offline-verdict.json', verdictFor(offline),
+        );
+        const offlineAppend = appendVerdict(dir, offlineFile, offlineVerdict);
+        assert.equal(offlineAppend.status, 2);
+        assert.match(offlineAppend.stderr, /offline success/);
     } finally {
         fs.rmSync(dir, { recursive: true, force: true });
         fs.rmSync(files, { recursive: true, force: true });

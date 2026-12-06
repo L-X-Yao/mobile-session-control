@@ -346,7 +346,7 @@ function testLogOk(row) {
     const pass = text.match(/^OK cli tests \((\d+)\)$/m);
     if (!pass) return false;
     if (Number(pass[1]) !== row.test_passed) return false;
-    return text.includes('OK all offline checks');
+    return /^OK all offline checks$/m.test(text);
 }
 
 const verifyCache = new Map();
@@ -517,7 +517,7 @@ function gateOk(row) {
     const pass = verified.log.match(/^OK cli tests \((\d+)\)$/m);
     if (!pass) return false;
     if (Number(pass[1]) !== row.test_passed) return false;
-    if (!verified.log.includes('OK all offline checks')) return false;
+    if (!/^OK all offline checks$/m.test(verified.log)) return false;
     return testLogOk(row);
 }
 

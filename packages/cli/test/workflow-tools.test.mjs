@@ -143,6 +143,19 @@ test('review packet pins a committed branch to a clean base diff', () => {
         assert.equal(gatedPacket.test.passed, 1);
         assert.equal(packetHash(gatedPacket), gatedPacket.packet_hash);
 
+        fs.writeFileSync(
+            path.join(dir, 'scripts', 'verify.mjs'),
+            'console.log("OK cli tests (1)");\nconsole.log("NOT OK all offline checks");\n',
+        );
+        git('add', 'scripts/verify.mjs');
+        git('commit', '-m', 'negative offline marker');
+        const negative = spawnSync(process.execPath, [
+            path.join(dir, 'scripts', 'review-packet.mjs'),
+            '--base', 'main', '--json', '--with-tests', '--task-id', 'msc-test-negative',
+        ], { cwd: dir, encoding: 'utf8' });
+        assert.notEqual(negative.status, 0);
+        assert.match(negative.stderr, /offline checks did not report success/);
+
         outDir = fs.mkdtempSync(path.join(os.tmpdir(), 'msc-packet-out-'));
         const outFile = path.join(outDir, 'packet.json');
         const written = spawnSync(process.execPath, [
