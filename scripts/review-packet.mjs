@@ -292,6 +292,7 @@ function slug(value) {
 const taskId = taskIdArg
     ?? `msc-${new Date().toISOString().slice(0, 10)}-${slug(branch === 'HEAD' ? `detached-${head}` : branch) || head}`;
 
+const createdAt = new Date().toISOString();
 const packet = {
     schema: 'review-packet/2',
     project: 'msc',
@@ -312,10 +313,22 @@ const packet = {
     brief,
     test: testEvidence,
     env_lock: envLock,
-    gate: null,
+    gate: withTests ? {
+        name: 'offline-tests',
+        sha: testEvidence.log_sha256,
+        epoch: createdAt,
+        steps: [{
+            name: testEvidence.command,
+            exit_code: testEvidence.exit_code,
+            log_sha256: testEvidence.log_sha256,
+        }],
+        result: 'PASS',
+        expires_at: null,
+        acceptance: [],
+    } : null,
     evidence: null,
     blind: false,
-    created_at: new Date().toISOString(),
+    created_at: createdAt,
     tool_version: 'msc-review-packet/1',
 };
 packet.packet_hash = packetHash(packet);

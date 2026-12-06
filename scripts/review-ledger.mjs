@@ -424,6 +424,7 @@ function makeEntry(packet, verdict, storedHash) {
         task_id: packet.task_id,
         diff_sha256: packet.diff_sha256,
         base_tree: packet.base_tree ?? null,
+        merge_base: packet.merge_base ?? null,
         head_sha: packet.head_sha ?? null,
         head_tree: packet.head_tree ?? null,
         model: verdict.model,
@@ -445,6 +446,9 @@ function makeEntry(packet, verdict, storedHash) {
         package_lock_sha: env.package_lock_sha ?? null,
         corpus_version: env.corpus_version ?? null,
         brief_sha: packet.brief?.sha256 ?? null,
+        gate: packet.gate ?? null,
+        gate_sha: packet.gate ? sha256(canonical(packet.gate)) : null,
+        gate_result: packet.gate?.result ?? null,
         freeze_mode: packet.freeze_mode ?? null,
         signed_at: verdict.signed_at || new Date().toISOString(),
     };

@@ -80,6 +80,10 @@ test('review packet pins a committed branch to a clean base diff', () => {
         fs.copyFileSync(
             WORKFLOW_RULES, path.join(dir, 'scripts', 'workflow-rules.mjs'),
         );
+        fs.writeFileSync(
+            path.join(dir, 'scripts', 'verify.mjs'),
+            'console.log("OK cli tests (1)");\nconsole.log("OK all offline checks");\n',
+        );
         const git = (...args) => {
             const result = spawnSync('git', args, { cwd: dir, encoding: 'utf8' });
             assert.equal(result.status, 0, result.stderr);
@@ -126,6 +130,18 @@ test('review packet pins a committed branch to a clean base diff', () => {
         assert.equal(pinned.test.evidence_level, 'NO_DATA');
         assert.equal(pinned.blind, false);
         assert.equal(packetHash(pinned), pinned.packet_hash);
+
+        const gated = spawnSync(process.execPath, [
+            path.join(dir, 'scripts', 'review-packet.mjs'),
+            '--base', 'main', '--json', '--with-tests', '--task-id', 'msc-test-gate',
+        ], { cwd: dir, encoding: 'utf8' });
+        assert.equal(gated.status, 0, gated.stderr);
+        const gatedPacket = JSON.parse(gated.stdout);
+        assert.equal(gatedPacket.gate.result, 'PASS');
+        assert.equal(gatedPacket.gate.steps[0].exit_code, 0);
+        assert.match(gatedPacket.gate.sha, /^[0-9a-f]{64}$/);
+        assert.equal(gatedPacket.test.passed, 1);
+        assert.equal(packetHash(gatedPacket), gatedPacket.packet_hash);
 
         outDir = fs.mkdtempSync(path.join(os.tmpdir(), 'msc-packet-out-'));
         const outFile = path.join(outDir, 'packet.json');

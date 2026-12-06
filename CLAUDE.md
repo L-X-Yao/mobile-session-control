@@ -40,9 +40,10 @@ The operational stages, review triggers, review-packet format, evidence rules
 and multi-session collaboration rules are specified in
 `docs/DEVELOPMENT-WORKFLOW.md`. Use `npm run precommit` before a commit,
 `npm run review:packet -- --json --out <path> --with-tests` for an independent
-review, `npm run review:ledger -- append --packet <path> --verdict <path>` to
-record the verdict, and `npm run hooks:install` to install the local process
-hooks. Hooks enforce process only; they are not user approval.
+review, `npm run review:freeze -- open --packet <path>` to freeze the candidate,
+`npm run review:ledger -- append --packet <path> --verdict <path>` to record the
+verdict, and `npm run hooks:install` to install the local process hooks. Hooks
+enforce process only; they are not user approval.
 
 - Keep implementation, independent verification and safety review separate when
   multiple sessions are available. Verify current session identities with the

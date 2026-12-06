@@ -28,7 +28,7 @@ tools; do not infer it from a display name.
 | 2. Classify | Separate pure code/docs from gated actions; write an exact manifest for a gated action | Manifest, user approval |
 | 3. Implement | One concern per batch; fake/loopback by default; regression tests with the change | Diff |
 | 4. Verify | `npm test`; `npm run precommit` requires the index to match the working tree, checks staged paths and blobs, then runs the suite | Test counts |
-| 5. Review | Independent review when triggered; pin the review packet | Review packet |
+| 5. Review | Independent review when triggered; pin the review packet and freeze the candidate | Review packet, freeze record |
 | 6. Approve | Routine merge/push after PASS + green gate + ledger entry; explicit user approval for release, tag, flash, params, flight, deployment or real action | Ledger entry, user message |
 | 7. Close out | Clean tree, remove temporary review worktrees, update `.local/CONTEXT-HANDOFF.md`, record HEAD | `git status`, `git worktree list` |
 
@@ -109,6 +109,25 @@ The review reply carries the shared review block with the project additions
 `status: open|fixed|declined`; `fixed` also needs a resolvable
 `fail_first_commit`.
 
+## Freeze and push hook
+
+`npm run review:freeze -- open --packet <packet.json>` freezes a clean committed
+candidate in a 0600 record under the git common directory. `close` releases it;
+`close --supersede` replaces it; `status` prints it. A no-base packet cannot be
+frozen.
+
+`npm run hooks:install` installs two local process hooks:
+
+- `pre-commit` rejects a new commit while the current candidate branch is frozen;
+  close or supersede the freeze first.
+- `pre-push` requires a ledger PASS that matches the pushed tip, with a green
+  packet `gate`, no open high/medium finding, and a recomputed
+  `merge_base..tip` diff equal to the reviewed `diff_sha256`. Tag pushes are
+  rejected because release/tag approval is separate.
+
+Hooks are local process controls. `--no-verify` bypasses them and is not user
+approval.
+
 ## Severity and resolution
 
 | Severity | Effect |
@@ -158,6 +177,7 @@ packet. The reviewer confirms the fix and states whether any high/medium remain.
 | `npm run precommit` | Reject staged private/runtime files, require a clean working tree, then run `npm test` |
 | `npm run review:packet` | Produce the pinned review packet; `--json`/`--out` emit the machine-readable packet |
 | `npm run review:ledger` | Append or query the private review ledger |
+| `npm run review:freeze` | Freeze, close or inspect the active candidate |
 | `npm run scenario` | Offline fake-host end-to-end slice with a JSON report |
 | `npm run bench` | Offline latency/RSS benchmark against the fake host |
 | `npm run p0:gate` | Claude capability gate, offline test suite and the normal managed e2e |
