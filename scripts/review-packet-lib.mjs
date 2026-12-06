@@ -34,11 +34,12 @@ export function loadJson(file, label = 'JSON') {
     try {
         text = fs.readFileSync(file, 'utf8');
     } catch (error) {
-        throw new Error(`cannot read ${label} ${file}: ${error.message}`);
+        throw new Error(`cannot read ${label}: ${error.code || 'read error'}`);
     }
     try {
         return JSON.parse(text);
-    } catch (error) {
-        throw new Error(`cannot parse ${label} ${file}: ${error.message}`);
+    } catch {
+        // Do not echo the parser diagnostic: it can include input fragments.
+        throw new Error(`${label} is not valid JSON`);
     }
 }

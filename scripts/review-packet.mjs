@@ -10,7 +10,7 @@ import fs from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { isSensitive } from './workflow-rules.mjs';
+import { blockedStagedFile, isSensitive } from './workflow-rules.mjs';
 import { packetHash, sha256 } from './review-packet-lib.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -162,6 +162,10 @@ if (baseRef) {
         worktreeState = 'clean';
         worktreeHash = 'clean';
     }
+}
+const blocked = files.filter((file) => blockedStagedFile(file));
+if (blocked.length > 0) {
+    fail(`private or runtime path in review packet: ${blocked.join(', ')}`);
 }
 const sensitive = files.filter(isSensitive);
 

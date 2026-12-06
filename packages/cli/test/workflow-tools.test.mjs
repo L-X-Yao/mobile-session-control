@@ -152,6 +152,16 @@ test('review packet pins a committed branch to a clean base diff', () => {
         ], { cwd: dir, encoding: 'utf8' });
         assert.equal(dirty.status, 2);
         assert.match(dirty.stderr, /clean worktree/);
+
+        fs.mkdirSync(path.join(dir, '.local'));
+        fs.writeFileSync(path.join(dir, '.local', 'private.json'), '{}\n');
+        git('add', '.local/private.json');
+        const privatePacket = spawnSync(process.execPath, [
+            path.join(dir, 'scripts', 'review-packet.mjs'), '--json',
+            '--task-id', 'msc-test-private',
+        ], { cwd: dir, encoding: 'utf8' });
+        assert.equal(privatePacket.status, 2);
+        assert.match(privatePacket.stderr, /private or runtime path/);
     } finally {
         fs.rmSync(dir, { recursive: true, force: true });
         if (outDir) fs.rmSync(outDir, { recursive: true, force: true });
