@@ -34,16 +34,18 @@ const hooks = {
     'pre-commit': '#!/bin/sh\n'
         + `# ${MARKER}\n`
         + 'node "$(git rev-parse --show-toplevel)/scripts/review-freeze.mjs" check-commit || exit $?\n'
-        + 'node "$(git rev-parse --show-toplevel)/scripts/precommit.mjs" || exit $?\n'
-        + 'marker="$(git rev-parse --git-path review-hook-ok)"\n'
-        + 'git rev-parse HEAD > "$marker" 2>/dev/null || true\n',
+        + 'exec node "$(git rev-parse --show-toplevel)/scripts/precommit.mjs"\n',
     'pre-merge-commit': '#!/bin/sh\n'
         + `# ${MARKER}\n`
-        + 'node "$(git rev-parse --show-toplevel)/scripts/review-freeze.mjs" check-commit || exit $?\n'
+        + 'exec node "$(git rev-parse --show-toplevel)/scripts/review-freeze.mjs" check-commit\n',
+    'commit-msg': '#!/bin/sh\n'
+        + `# ${MARKER}\n`
         + 'marker="$(git rev-parse --git-path review-hook-ok)"\n'
         + 'git rev-parse HEAD > "$marker" 2>/dev/null || true\n',
     'post-commit': '#!/bin/sh\n'
         + `# ${MARKER}\n`
+        + 'parents="$(git rev-list --parents -n 1 HEAD | wc -w)"\n'
+        + 'if [ "$parents" -gt 2 ]; then exit 0; fi\n'
         + 'marker="$(git rev-parse --git-path review-hook-ok)"\n'
         + 'old=""\n'
         + 'if [ -f "$marker" ]; then old="$(cat "$marker")"; rm -f "$marker"; fi\n'
@@ -52,6 +54,17 @@ const hooks = {
         + '  node "$(git rev-parse --show-toplevel)/scripts/review-bypass.mjs" record '
         + '--action commit --commit "$(git rev-parse HEAD)" '
         + '--reason "unrecorded --no-verify" --approved-by UNKNOWN\n'
+        + 'fi\n',
+    'post-merge': '#!/bin/sh\n'
+        + `# ${MARKER}\n`
+        + 'marker="$(git rev-parse --git-path review-hook-ok)"\n'
+        + 'old=""\n'
+        + 'if [ -f "$marker" ]; then old="$(cat "$marker")"; rm -f "$marker"; fi\n'
+        + 'first="$(git rev-parse HEAD^1 2>/dev/null || true)"\n'
+        + 'if [ "$old" != "$first" ]; then\n'
+        + '  node "$(git rev-parse --show-toplevel)/scripts/review-bypass.mjs" record '
+        + '--action commit --commit "$(git rev-parse HEAD)" '
+        + '--reason "unrecorded --no-verify merge" --approved-by UNKNOWN\n'
         + 'fi\n',
     'pre-push': '#!/bin/sh\n'
         + `# ${MARKER}\n`

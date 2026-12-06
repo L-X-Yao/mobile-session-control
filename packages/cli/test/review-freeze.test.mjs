@@ -696,12 +696,16 @@ test('install hooks adds freeze checks to pre-commit and pre-push', () => {
         const hooks = git('rev-parse', '--git-path', 'hooks');
         const preCommit = fs.readFileSync(path.join(dir, hooks, 'pre-commit'), 'utf8');
         const preMerge = fs.readFileSync(path.join(dir, hooks, 'pre-merge-commit'), 'utf8');
+        const commitMsg = fs.readFileSync(path.join(dir, hooks, 'commit-msg'), 'utf8');
         const postCommit = fs.readFileSync(path.join(dir, hooks, 'post-commit'), 'utf8');
+        const postMerge = fs.readFileSync(path.join(dir, hooks, 'post-merge'), 'utf8');
         const prePush = fs.readFileSync(path.join(dir, hooks, 'pre-push'), 'utf8');
         assert.match(preCommit, /review-freeze\.mjs" check-commit/);
         assert.match(preCommit, /precommit\.mjs/);
         assert.match(preMerge, /review-freeze\.mjs" check-commit/);
+        assert.match(commitMsg, /review-hook-ok/);
         assert.match(postCommit, /review-bypass\.mjs" record/);
+        assert.match(postMerge, /unrecorded --no-verify merge/);
         assert.match(prePush, /review-freeze\.mjs" check-push/);
 
         const packetFile = writeJson(files, 'packet.json', packetFixture(dir));
@@ -722,6 +726,68 @@ test('install hooks adds freeze checks to pre-commit and pre-push', () => {
     } finally {
         fs.rmSync(dir, { recursive: true, force: true });
         fs.rmSync(files, { recursive: true, force: true });
+    }
+});
+
+test('post-merge records a --no-verify merge bypass', () => {
+    const { dir, files, git } = fixture();
+    try {
+        const installed = spawnSync(process.execPath, [
+            path.join(dir, 'scripts', 'install-hooks.mjs'),
+        ], { cwd: dir, encoding: 'utf8' });
+        assert.equal(installed.status, 0, installed.stderr);
+        const packetFile = writeJson(files, 'packet.json', packetFixture(dir));
+        assert.equal(runFreeze(dir, ['open', '--packet', packetFile]).status, 0);
+        git('checkout', '-b', 'side');
+        fs.writeFileSync(path.join(dir, 'side.txt'), 'side\n');
+        git('add', 'side.txt');
+        git('commit', '-m', 'side');
+        git('checkout', 'feature');
+        const merge = spawnSync('git', ['merge', '--no-verify', '--no-ff', 'side', '-m', 'merge'], {
+            cwd: dir, encoding: 'utf8',
+        });
+        assert.equal(merge.status, 0, merge.stderr);
+        const check = spawnSync(process.execPath, [
+            path.join(dir, 'scripts', 'review-bypass.mjs'), 'check',
+        ], { cwd: dir, encoding: 'utf8' });
+        assert.equal(check.status, 1);
+        assert.match(check.stdout, /unrecorded --no-verify merge/);
+    } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+        fs.rmSync(files, { recursive: true, force: true });
+    }
+});
+
+test('a stale marker after commit-msg failure does not hide a bypass', () => {
+    const { dir, git } = fixture();
+    try {
+        const installed = spawnSync(process.execPath, [
+            path.join(dir, 'scripts', 'install-hooks.mjs'),
+        ], { cwd: dir, encoding: 'utf8' });
+        assert.equal(installed.status, 0, installed.stderr);
+        const hooks = git('rev-parse', '--git-path', 'hooks');
+        const commitMsg = path.join(dir, hooks, 'commit-msg');
+        fs.writeFileSync(commitMsg, '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+        fs.chmodSync(commitMsg, 0o755);
+        fs.writeFileSync(path.join(dir, 'normal.txt'), 'normal\n');
+        git('add', 'normal.txt');
+        const failed = spawnSync('git', ['commit', '-m', 'will fail'], {
+            cwd: dir, encoding: 'utf8',
+        });
+        assert.notEqual(failed.status, 0);
+        fs.writeFileSync(commitMsg, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+        fs.chmodSync(commitMsg, 0o755);
+        const bypass = spawnSync('git', ['commit', '--no-verify', '-m', 'bypass'], {
+            cwd: dir, encoding: 'utf8',
+        });
+        assert.equal(bypass.status, 0, bypass.stderr);
+        const check = spawnSync(process.execPath, [
+            path.join(dir, 'scripts', 'review-bypass.mjs'), 'check',
+        ], { cwd: dir, encoding: 'utf8' });
+        assert.equal(check.status, 1);
+        assert.match(check.stdout, /unrecorded --no-verify/);
+    } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
     }
 });
 

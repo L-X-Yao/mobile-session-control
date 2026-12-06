@@ -275,6 +275,16 @@ test('review packet rejects sensitive content before writing', () => {
         assert.match(binaryPacket.stderr, /sensitive content/);
         fs.rmSync(binaryFile);
 
+        const utf16File = path.join(dir, 'utf16.dat');
+        fs.writeFileSync(
+            utf16File,
+            Buffer.from(`AKIA${'A'.repeat(16)}\n`, 'utf16le'),
+        );
+        const utf16Packet = runPacket();
+        assert.equal(utf16Packet.status, 2);
+        assert.match(utf16Packet.stderr, /sensitive content/);
+        fs.rmSync(utf16File);
+
         const largeFile = path.join(dir, 'large.txt');
         fs.writeFileSync(
             largeFile,

@@ -44,8 +44,19 @@ export function scanBuffer(buffer) {
     const overlap = 4096;
     for (let offset = 0; offset < buffer.length; offset += chunkSize - overlap) {
         const end = Math.min(buffer.length, offset + chunkSize);
-        const text = buffer.subarray(offset, end).toString(binary ? 'latin1' : 'utf8');
-        for (const name of scanText(text)) hits.add(name);
+        const slice = buffer.subarray(offset, end);
+        const texts = [slice.toString(binary ? 'latin1' : 'utf8')];
+        if (binary) {
+            texts.push(slice.toString('utf16le'));
+            if (slice.length % 2 === 0) {
+                const swapped = Buffer.from(slice);
+                swapped.swap16();
+                texts.push(swapped.toString('utf16le'));
+            }
+        }
+        for (const text of texts) {
+            for (const name of scanText(text)) hits.add(name);
+        }
         if (end === buffer.length) break;
     }
     return [...hits];
