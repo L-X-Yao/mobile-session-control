@@ -131,10 +131,11 @@ frozen.
   green (non-empty steps, bound non-expired test log, packet/verdict paths
   re-verified), no open high/medium finding may remain, and the pushed tip must
   be either the reviewed head or a merge of exactly the reviewed head and base.
-  The hook reruns `scripts/verify.mjs` and compares the actual log hash with the
-  packet gate, so a hand-written log is not accepted. Non-fast-forward pushes,
-  branch/tag deletion and tag pushes are rejected; those need explicit user
-  approval.
+  The hook reruns `scripts/verify.mjs` in a temporary detached worktree at the
+  reviewed head and compares the actual log hash with the packet gate, so a log
+  from another worktree or a hand-written log is not accepted. Non-fast-forward
+  pushes, branch/tag deletion and tag pushes are rejected; those need explicit
+  user approval.
 
 Hooks are local process controls. `--no-verify` bypasses them and is not user
 approval.

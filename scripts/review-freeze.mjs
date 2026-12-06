@@ -2,6 +2,7 @@
 // Freeze a candidate during review and gate commits/pushes against the ledger.
 // Local process only; --no-verify bypasses it and is not user approval.
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { parseArgs } from 'node:util';
@@ -343,20 +344,66 @@ function testLogOk(row) {
     return hash === row.test_log_sha256 && hash === row.gate?.sha;
 }
 
-let verifyCache = null;
-function currentVerifyLog() {
-    if (verifyCache) return verifyCache;
-    const result = spawnSync(process.execPath, [path.join(ROOT, 'scripts/verify.mjs')], {
-        cwd: ROOT,
-        encoding: 'utf8',
-        timeout: 600000,
-        maxBuffer: 50 * 1024 * 1024,
-    });
-    verifyCache = {
-        status: result.status ?? 1,
-        log: `${result.stdout || ''}${result.stderr || ''}`,
-    };
-    return verifyCache;
+const verifyCache = new Map();
+function verifyLogFor(sha) {
+    if (verifyCache.has(sha)) return verifyCache.get(sha);
+    if (!isFullSha(sha) || git(['cat-file', '-e', `${sha}^{commit}`]).status !== 0) {
+        const missing = { status: 1, log: '' };
+        verifyCache.set(sha, missing);
+        return missing;
+    }
+    let dir;
+    try {
+        dir = fs.mkdtempSync(path.join(os.tmpdir(), 'msc-review-verify-'));
+        fs.rmdirSync(dir);
+    } catch {
+        const failed = { status: 1, log: '' };
+        verifyCache.set(sha, failed);
+        return failed;
+    }
+    const added = git(['worktree', 'add', '--detach', dir, sha]);
+    if (added.status !== 0) {
+        try {
+            fs.rmSync(dir, { recursive: true, force: true });
+        } catch {
+            // The worktree was not created.
+        }
+        const failed = { status: 1, log: '' };
+        verifyCache.set(sha, failed);
+        return failed;
+    }
+    try {
+        const local = path.join(ROOT, '.local');
+        if (fs.existsSync(local)) {
+            try {
+                fs.symlinkSync(local, path.join(dir, '.local'), 'dir');
+            } catch {
+                // The test tree may already contain .local.
+            }
+        }
+        const result = spawnSync(process.execPath, [path.join(dir, 'scripts/verify.mjs')], {
+            cwd: dir,
+            encoding: 'utf8',
+            timeout: 600000,
+            maxBuffer: 50 * 1024 * 1024,
+        });
+        const entry = {
+            status: result.status ?? 1,
+            log: `${result.stdout || ''}${result.stderr || ''}`,
+        };
+        verifyCache.set(sha, entry);
+        return entry;
+    } finally {
+        const removed = git(['worktree', 'remove', '--force', dir]);
+        if (removed.status !== 0) {
+            try {
+                fs.rmSync(dir, { recursive: true, force: true });
+            } catch {
+                // Best effort cleanup.
+            }
+            git(['worktree', 'prune']);
+        }
+    }
 }
 
 function gateOk(row) {
@@ -459,7 +506,7 @@ function gateOk(row) {
     if (reviewedDiff.status !== 0 || sha256(reviewedDiff.stdout) !== row.diff_sha256) {
         return false;
     }
-    const verified = currentVerifyLog();
+    const verified = verifyLogFor(row.head_sha);
     if (verified.status !== 0) return false;
     const actualLogHash = sha256(verified.log);
     if (actualLogHash !== row.test_log_sha256 || actualLogHash !== gate.sha) return false;
