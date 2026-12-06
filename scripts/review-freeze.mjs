@@ -164,13 +164,17 @@ function isAncestor(ancestor, descendant) {
     return git(['merge-base', '--is-ancestor', ancestor, descendant]).status === 0;
 }
 
-function changedFilesFromGit(packet) {
+function changedFilesFor(base, head) {
     const names = git([
         'diff', '--name-only', '--no-renames', '-z',
-        packet.merge_base, packet.head_sha,
+        base, head,
     ]);
     if (names.status !== 0) fail('packet changed files could not be recomputed');
     return names.stdout.split('\0').filter(Boolean).sort();
+}
+
+function changedFilesFromGit(packet) {
+    return changedFilesFor(packet.merge_base, packet.head_sha);
 }
 
 function readPacket(file) {
@@ -339,6 +343,22 @@ function testLogOk(row) {
     return hash === row.test_log_sha256 && hash === row.gate?.sha;
 }
 
+let verifyCache = null;
+function currentVerifyLog() {
+    if (verifyCache) return verifyCache;
+    const result = spawnSync(process.execPath, [path.join(ROOT, 'scripts/verify.mjs')], {
+        cwd: ROOT,
+        encoding: 'utf8',
+        timeout: 600000,
+        maxBuffer: 50 * 1024 * 1024,
+    });
+    verifyCache = {
+        status: result.status ?? 1,
+        log: `${result.stdout || ''}${result.stderr || ''}`,
+    };
+    return verifyCache;
+}
+
 function gateOk(row) {
     if (!row || typeof row !== 'object' || Array.isArray(row)) return false;
     if (row.project !== 'msc' || row.verdict !== 'PASS') return false;
@@ -384,8 +404,21 @@ function gateOk(row) {
         || packet.test?.log_path !== row.test_log_path) {
         return false;
     }
+    const files = changedFilesFor(row.merge_base, row.head_sha);
+    if (!Array.isArray(packet.changed_files)
+        || JSON.stringify([...packet.changed_files].sort()) !== JSON.stringify(files)) {
+        return false;
+    }
+    const sensitive = files.filter(isSensitive).sort();
+    if (!Array.isArray(packet.sensitive_paths)
+        || JSON.stringify([...packet.sensitive_paths].sort()) !== JSON.stringify(sensitive)) {
+        return false;
+    }
+    if (files.some((file) => blockedStagedFile(file))) return false;
     const verdict = readRowJson(row.verdict_path);
     if (!verdict
+        || verdict.schema !== 'review-verdict/2'
+        || !Array.isArray(verdict.findings)
         || verdict.packet_hash !== row.packet_hash
         || verdict.task_id !== row.task_id
         || verdict.model !== row.model
@@ -395,11 +428,41 @@ function gateOk(row) {
         || sha256(canonical(verdict)) !== row.verdict_hash) {
         return false;
     }
+    let openHigh = 0;
+    let openMedium = 0;
+    let openLow = 0;
+    for (const finding of verdict.findings) {
+        if (!finding || typeof finding !== 'object' || Array.isArray(finding)) return false;
+        if (typeof finding.id !== 'string' || !finding.id
+            || typeof finding.file !== 'string' || !finding.file
+            || typeof finding.evidence !== 'string' || !finding.evidence) return false;
+        if (!['high', 'medium', 'low'].includes(finding.severity)) return false;
+        if (!['open', 'fixed', 'declined'].includes(finding.status)) return false;
+        if (finding.status === 'open') {
+            if (finding.severity === 'high') openHigh += 1;
+            if (finding.severity === 'medium') openMedium += 1;
+            if (finding.severity === 'low') openLow += 1;
+        }
+        if (finding.status === 'fixed'
+            && (!isFullSha(finding.fixed) || !isFullSha(finding.fail_first_commit))) {
+            return false;
+        }
+    }
+    if (row.findings !== verdict.findings.length) return false;
+    if (row.open_high !== openHigh || row.open_medium !== openMedium) return false;
+    if (row.open_low !== openLow) return false;
+    if (row.false_positives !== (verdict.false_positives ?? 0)) return false;
+    if (Boolean(row.rework) !== Boolean(verdict.rework)) return false;
+    if (verdict.verdict === 'PASS' && (openHigh > 0 || openMedium > 0)) return false;
     if (treeOf(row.head_sha) !== row.head_tree) return false;
     const reviewedDiff = git(['diff', '--binary', '--full-index', row.merge_base, row.head_sha]);
     if (reviewedDiff.status !== 0 || sha256(reviewedDiff.stdout) !== row.diff_sha256) {
         return false;
     }
+    const verified = currentVerifyLog();
+    if (verified.status !== 0) return false;
+    const actualLogHash = sha256(verified.log);
+    if (actualLogHash !== row.test_log_sha256 || actualLogHash !== gate.sha) return false;
     return testLogOk(row);
 }
 

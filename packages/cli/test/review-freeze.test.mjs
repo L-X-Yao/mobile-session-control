@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { packetHash, sha256 } from '../../../scripts/review-packet-lib.mjs';
+import { canonical, packetHash, sha256 } from '../../../scripts/review-packet-lib.mjs';
 
 const REVIEW = fileURLToPath(new URL('../../../scripts/review-packet.mjs', import.meta.url));
 const REVIEW_LIB = fileURLToPath(
@@ -20,6 +20,8 @@ const FREEZE = fileURLToPath(new URL('../../../scripts/review-freeze.mjs', impor
 const INSTALL_HOOKS = fileURLToPath(
     new URL('../../../scripts/install-hooks.mjs', import.meta.url),
 );
+const VERIFY_LOG = 'OK syntax (1 files)\nOK tracked paths (1 files)\n'
+    + 'OK secret/path scan (1 files)\nOK cli tests (1)\nOK all offline checks\n';
 
 function fixture() {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'msc-review-freeze-'));
@@ -37,6 +39,10 @@ function fixture() {
     fs.writeFileSync(
         path.join(dir, 'scripts', 'precommit.mjs'),
         'process.exit(0);\n',
+    );
+    fs.writeFileSync(
+        path.join(dir, 'scripts', 'verify.mjs'),
+        `process.stdout.write(${JSON.stringify(VERIFY_LOG)});\n`,
     );
     const git = (...args) => {
         const result = spawnSync('git', args, { cwd: dir, encoding: 'utf8' });
@@ -79,7 +85,7 @@ function packetFixture(dir, taskId = 'msc-test-freeze') {
 
 function withGate(packet, files) {
     const logPath = path.join(files, `gate-${packet.task_id}.log`);
-    fs.writeFileSync(logPath, 'gate log\n', { mode: 0o600 });
+    fs.writeFileSync(logPath, VERIFY_LOG, { mode: 0o600 });
     fs.chmodSync(logPath, 0o600);
     const log = sha256(fs.readFileSync(logPath));
     const gated = {
@@ -474,6 +480,109 @@ test('review ledger rejects an invalid gate on PASS', () => {
         const result = appendVerdict(dir, packetFile, verdictFile);
         assert.equal(result.status, 2);
         assert.match(result.stderr, /gate steps/);
+    } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+        fs.rmSync(files, { recursive: true, force: true });
+    }
+});
+
+test('review freeze reruns the gate instead of trusting a forged log', () => {
+    const { dir, files } = fixture();
+    try {
+        const base = withGate(packetFixture(dir), files);
+        const logPath = path.join(files, 'forged-gate.log');
+        fs.writeFileSync(logPath, 'forged log without any test run\n', { mode: 0o600 });
+        fs.chmodSync(logPath, 0o600);
+        const hash = sha256(fs.readFileSync(logPath));
+        const forged = {
+            ...base,
+            test: { ...base.test, log_path: logPath, log_sha256: hash },
+            gate: {
+                ...base.gate,
+                sha: hash,
+                steps: [{
+                    name: 'node scripts/verify.mjs',
+                    exit_code: 0,
+                    log_sha256: hash,
+                }],
+            },
+        };
+        forged.packet_hash = packetHash(forged);
+        const packetFile = writeJson(files, 'forged-gate-packet.json', forged);
+        const verdictFile = writeJson(files, 'forged-gate-verdict.json', verdictFor(forged));
+        assert.equal(appendVerdict(dir, packetFile, verdictFile).status, 0);
+        const blocked = runFreeze(
+            dir, ['check-push'], pushLine('refs/heads/feature', forged.head_sha),
+        );
+        assert.equal(blocked.status, 2);
+        assert.match(blocked.stderr, /push blocked/);
+    } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+        fs.rmSync(files, { recursive: true, force: true });
+    }
+});
+
+test('review freeze rechecks packet files and verdict findings', () => {
+    const { dir, files, ledger } = fixture();
+    try {
+        const base = withGate(packetFixture(dir), files);
+        const forgedPacket = {
+            ...base,
+            changed_files: [],
+            sensitive_paths: [],
+        };
+        forgedPacket.packet_hash = packetHash(forgedPacket);
+        const forgedVerdict = verdictFor(forgedPacket, {
+            findings: [{
+                id: 'H1',
+                severity: 'high',
+                file: 'feature.txt:1',
+                evidence: 'forged row hides an open high finding',
+                status: 'open',
+                fixed: '',
+                fail_first_commit: '',
+            }],
+        });
+        const packetFile = writeJson(files, 'c1-packet.json', forgedPacket);
+        const verdictFile = writeJson(files, 'c1-verdict.json', forgedVerdict);
+        const row = {
+            project: 'msc',
+            task_id: forgedPacket.task_id,
+            packet_path: packetFile,
+            verdict_path: verdictFile,
+            diff_sha256: forgedPacket.diff_sha256,
+            base_tree: forgedPacket.base_tree,
+            merge_base: forgedPacket.merge_base,
+            head_sha: forgedPacket.head_sha,
+            head_tree: forgedPacket.head_tree,
+            model: 'step-5',
+            session: 'msc-step',
+            review_kind: 'code',
+            verdict: 'PASS',
+            packet_hash: forgedPacket.packet_hash,
+            verdict_hash: sha256(canonical(forgedVerdict)),
+            findings: 1,
+            finding_details: [],
+            open_high: 0,
+            open_medium: 0,
+            open_low: 0,
+            false_positives: 0,
+            rework: false,
+            gate: forgedPacket.gate,
+            gate_sha: sha256(canonical(forgedPacket.gate)),
+            gate_result: 'PASS',
+            test_exit_code: 0,
+            test_log_sha256: forgedPacket.test.log_sha256,
+            test_log_path: forgedPacket.test.log_path,
+            freeze_mode: 'branch',
+            signed_at: '2026-12-06T00:00:00Z',
+        };
+        fs.writeFileSync(ledger, `${JSON.stringify(row)}\n`, { mode: 0o600 });
+        const blocked = runFreeze(
+            dir, ['check-push'], pushLine('refs/heads/feature', forgedPacket.head_sha),
+        );
+        assert.equal(blocked.status, 2);
+        assert.match(blocked.stderr, /push blocked/);
     } finally {
         fs.rmSync(dir, { recursive: true, force: true });
         fs.rmSync(files, { recursive: true, force: true });
