@@ -42,7 +42,9 @@ function isFullHash(value) {
 
 function safeText(value, label) {
     if (typeof value !== 'string' || value.length === 0) fail(`${label} must be a non-empty string`);
-    if (/[\u0000-\u001f\u007f]/.test(value)) fail(`${label} contains control characters`);
+    if (/[\u0000-\u001f\u007f\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]/.test(value)) {
+        fail(`${label} contains control characters`);
+    }
 }
 
 function commonFile(name) {
@@ -61,6 +63,37 @@ function freezeFile() {
 
 function ledgerFile() {
     return commonFile('review-ledger.jsonl');
+}
+
+function historyFile() {
+    return commonFile('review-freeze-history.jsonl');
+}
+
+function appendHistory(event) {
+    let fd;
+    try {
+        fd = fs.openSync(
+            historyFile(),
+            fs.constants.O_APPEND | fs.constants.O_CREAT
+                | fs.constants.O_WRONLY | fs.constants.O_NOFOLLOW,
+            0o600,
+        );
+        fs.fchmodSync(fd, 0o600);
+        const buffer = Buffer.from(`${JSON.stringify(event)}\n`, 'utf8');
+        const written = fs.writeSync(fd, buffer);
+        if (written !== buffer.length) fail('short freeze history write');
+        fs.fsyncSync(fd);
+    } catch (error) {
+        fail(`cannot write freeze history: ${error.code || 'write error'}`);
+    } finally {
+        if (fd !== undefined) {
+            try {
+                fs.closeSync(fd);
+            } catch {
+                // Best effort.
+            }
+        }
+    }
 }
 
 function checkPrivateFile(file) {
@@ -266,12 +299,29 @@ function openFreeze(file, supersede, approvedBy, reason) {
         created_at: new Date().toISOString(),
         closed_at: null,
         close_reason: null,
-        superseded_from: existing?.active ? existing.packet_hash : null,
+        superseded_from: existing?.packet_hash ?? null,
         approved_by: existing?.active ? approvedBy : null,
         approval_reason: existing?.active ? reason : null,
     };
     writePrivate(freezeFile(), freeze);
+    appendHistory({
+        schema: 'review-freeze-history/1',
+        at: freeze.created_at,
+        action: existing?.active ? 'supersede' : 'open',
+        task_id: freeze.task_id,
+        packet_hash: freeze.packet_hash,
+        superseded_from: freeze.superseded_from,
+        approved_by: freeze.approved_by,
+        reason: freeze.approval_reason,
+    });
     process.stdout.write(`frozen ${freeze.task_id} ${freeze.head_sha.slice(0, 7)}\n`);
+}
+
+function hasConclusiveVerdict(packetHash) {
+    return readLedgerRows().some((row) => (
+        row.packet_hash === packetHash
+        && ['PASS', 'WARN', 'FAIL', 'NO_GO', 'STALE'].includes(row.verdict)
+    ));
 }
 
 function closeFreeze(reason, supersede, approvedBy) {
@@ -279,6 +329,9 @@ function closeFreeze(reason, supersede, approvedBy) {
     if (!freeze || !freeze.active) {
         process.stdout.write('no active freeze\n');
         return;
+    }
+    if (!supersede && !hasConclusiveVerdict(freeze.packet_hash)) {
+        fail('active freeze requires a recorded verdict or --supersede approval');
     }
     if (supersede) requireSupersedeApproval(approvedBy, reason);
     freeze.active = false;
@@ -289,6 +342,16 @@ function closeFreeze(reason, supersede, approvedBy) {
         freeze.approval_reason = reason;
     }
     writePrivate(freezeFile(), freeze);
+    appendHistory({
+        schema: 'review-freeze-history/1',
+        at: freeze.closed_at,
+        action: supersede ? 'supersede-close' : 'close',
+        task_id: freeze.task_id,
+        packet_hash: freeze.packet_hash,
+        superseded_from: freeze.superseded_from ?? null,
+        approved_by: freeze.approved_by ?? null,
+        reason: freeze.close_reason,
+    });
     process.stdout.write(`closed ${freeze.task_id} (${freeze.close_reason})\n`);
 }
 

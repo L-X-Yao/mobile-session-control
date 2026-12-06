@@ -262,6 +262,9 @@ if (withTests) {
     testStdout = verify.stdout || '';
     testStderr = verify.stderr || '';
     if (verify.status !== 0) {
+        if (scanText(`${testStdout}${testStderr}`).length > 0) {
+            fail('tests failed; output withheld (sensitive content)', verify.status || 1);
+        }
         if (jsonMode) {
             if (testStdout) process.stderr.write(testStdout);
             if (testStderr) process.stderr.write(testStderr);

@@ -45,7 +45,7 @@ function safeText(value, label) {
     if (typeof value !== 'string' || value.length === 0) {
         fail(`${label} must be a non-empty string`);
     }
-    if (/[\u0000-\u001f\u007f]/.test(value)) {
+    if (/[\u0000-\u001f\u007f\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]/.test(value)) {
         fail(`${label} contains control characters`);
     }
 }
@@ -679,7 +679,8 @@ if (command === 'append') {
         validateCore(packet, verdict, storedHash);
     }
     process.stdout.write(
-        `OK packet_hash=${storedHash.slice(0, 16)} verdict=${verdict.verdict}\n`,
+        `OK ${values.repo ? 'repo-bound' : 'spec-only'} `
+        + `packet_hash=${storedHash.slice(0, 16)} verdict=${verdict.verdict}\n`,
     );
 } else if (command === 'query') {
     const file = values.file ? path.resolve(values.file) : defaultLedgerFile();

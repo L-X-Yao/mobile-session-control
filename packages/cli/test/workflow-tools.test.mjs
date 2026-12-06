@@ -255,13 +255,79 @@ test('review packet rejects sensitive content before writing', () => {
         git('add', 'scripts', 'base.txt');
         git('commit', '-m', 'base');
         fs.writeFileSync(path.join(dir, 'secret.txt'), `AKIA${'A'.repeat(16)}\n`);
-        const packet = spawnSync(process.execPath, [
+        const runPacket = () => spawnSync(process.execPath, [
             path.join(dir, 'scripts', 'review-packet.mjs'), '--json',
             '--task-id', 'msc-test-secret',
         ], { cwd: dir, encoding: 'utf8' });
+        const packet = runPacket();
         assert.equal(packet.status, 2);
         assert.match(packet.stderr, /sensitive content/);
         assert.doesNotMatch(packet.stderr, /AKIA/);
+
+        fs.rmSync(path.join(dir, 'secret.txt'));
+        const binaryFile = path.join(dir, 'binary.dat');
+        fs.writeFileSync(binaryFile, Buffer.concat([
+            Buffer.from([0, 1, 2]),
+            Buffer.from(`AKIA${'A'.repeat(16)}\n`),
+        ]));
+        const binaryPacket = runPacket();
+        assert.equal(binaryPacket.status, 2);
+        assert.match(binaryPacket.stderr, /sensitive content/);
+        fs.rmSync(binaryFile);
+
+        const largeFile = path.join(dir, 'large.txt');
+        fs.writeFileSync(
+            largeFile,
+            `${'x'.repeat(2 * 1024 * 1024)}\nAKIA${'A'.repeat(16)}\n`,
+        );
+        const largePacket = runPacket();
+        assert.equal(largePacket.status, 2);
+        assert.match(largePacket.stderr, /sensitive content/);
+        fs.rmSync(largeFile);
+
+        const patFile = path.join(dir, 'pat.txt');
+        fs.writeFileSync(patFile, `${['github', 'pat', ''].join('_')}${'A'.repeat(30)}\n`);
+        const patPacket = runPacket();
+        assert.equal(patPacket.status, 2);
+        assert.match(patPacket.stderr, /sensitive content/);
+        fs.rmSync(patFile);
+
+        const hexFile = path.join(dir, 'hex.txt');
+        fs.writeFileSync(hexFile, `${'A'.repeat(48)}\n`);
+        const hexPacket = runPacket();
+        assert.equal(hexPacket.status, 2);
+        assert.match(hexPacket.stderr, /sensitive content/);
+        fs.rmSync(hexFile);
+
+        const cases = [
+            ['client_secret', `${['client', 'secret'].join('_')}=${'a'.repeat(32)}`],
+            ['access_token', `access_token: ${'A'.repeat(32)}`],
+            ['sessionToken', `sessionToken=${'b'.repeat(32)}`],
+            ['api.key', `api.key = '${'c'.repeat(32)}'`],
+            ['API KEY', `API KEY: ${'D'.repeat(32)}`],
+            ['hex64', `${'a'.repeat(64)}`],
+            ['base64', `token=${Buffer.from('abcdefghijklmnopqrstuvwxyz0123456789').toString('base64')}`],
+        ];
+        for (const [name, content] of cases) {
+            const caseFile = path.join(dir, `${name.replace(/[^a-z0-9]/gi, '_')}.txt`);
+            fs.writeFileSync(caseFile, `${content}\n`);
+            const result = runPacket();
+            assert.equal(result.status, 2, `${name} should be rejected`);
+            assert.match(result.stderr, /sensitive content/);
+            fs.rmSync(caseFile);
+        }
+
+        fs.writeFileSync(
+            path.join(dir, 'scripts', 'verify.mjs'),
+            `console.error("AKIA${'A'.repeat(16)}");\nprocess.exit(1);\n`,
+        );
+        const failedTest = spawnSync(process.execPath, [
+            path.join(dir, 'scripts', 'review-packet.mjs'), '--json',
+            '--with-tests', '--task-id', 'msc-test-failed-secret',
+        ], { cwd: dir, encoding: 'utf8' });
+        assert.notEqual(failedTest.status, 0);
+        assert.match(failedTest.stderr, /output withheld|sensitive/);
+        assert.doesNotMatch(failedTest.stderr, /AKIA/);
     } finally {
         fs.rmSync(dir, { recursive: true, force: true });
     }

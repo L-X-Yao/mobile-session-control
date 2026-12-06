@@ -22,26 +22,40 @@ function safeText(value, label) {
     if (typeof value !== 'string' || value.length === 0) {
         fail(`${label} must be a non-empty string`);
     }
-    if (/[\u0000-\u001f\u007f]/.test(value)) fail(`${label} contains control characters`);
+    if (/[\u0000-\u001f\u007f\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]/.test(value)) {
+        fail(`${label} contains control characters`);
+    }
 }
 
 function isFullSha(value) {
     return typeof value === 'string' && /^[0-9a-f]{40}$/.test(value);
 }
 
-function defaultFile() {
+function isFullHash(value) {
+    return typeof value === 'string' && /^[0-9a-f]{64}$/.test(value);
+}
+
+function commonFile(name) {
     const absolute = spawnSync(
         'git', ['rev-parse', '--path-format=absolute', '--git-common-dir'],
         { cwd: ROOT, encoding: 'utf8' },
     );
     if (absolute.status === 0 && absolute.stdout.trim()) {
-        return path.join(absolute.stdout.trim(), 'review-bypass.jsonl');
+        return path.join(absolute.stdout.trim(), name);
     }
     const relative = spawnSync('git', ['rev-parse', '--git-common-dir'], {
         cwd: ROOT, encoding: 'utf8',
     });
     if (relative.status !== 0 || !relative.stdout.trim()) fail('not a git work tree');
-    return path.resolve(ROOT, relative.stdout.trim(), 'review-bypass.jsonl');
+    return path.resolve(ROOT, relative.stdout.trim(), name);
+}
+
+function defaultFile() {
+    return commonFile('review-bypass.jsonl');
+}
+
+function ledgerFile() {
+    return commonFile('review-ledger.jsonl');
 }
 
 function checkFile(file) {
@@ -82,8 +96,25 @@ function readRows(file) {
     });
 }
 
+function readLedger() {
+    const file = ledgerFile();
+    if (!checkFile(file)) fail('review ledger not found');
+    return readRows(file);
+}
+
 function appendRow(file, row) {
-    const line = `${JSON.stringify(row)}\n`;
+    let line = `${JSON.stringify(row)}\n`;
+    if (fs.existsSync(file) && fs.statSync(file).size > 0) {
+        const readFd = fs.openSync(file, 'r');
+        const last = Buffer.alloc(1);
+        try {
+            const size = fs.fstatSync(readFd).size;
+            fs.readSync(readFd, last, 0, 1, size - 1);
+        } finally {
+            fs.closeSync(readFd);
+        }
+        if (last[0] !== 0x0a) line = `\n${line}`;
+    }
     let fd;
     try {
         fd = fs.openSync(
@@ -129,6 +160,7 @@ try {
             'approved-by': { type: 'string' },
             id: { type: 'string' },
             'review-task': { type: 'string' },
+            'packet-hash': { type: 'string' },
             file: { type: 'string' },
             pending: { type: 'boolean' },
         },
@@ -145,6 +177,10 @@ if (command === 'record') {
         fail('record requires --action commit|push');
     }
     if (!isFullSha(values.commit)) fail('record requires a full 40-hex --commit');
+    const commitObject = spawnSync(
+        'git', ['cat-file', '-e', `${values.commit}^{commit}`], { cwd: ROOT },
+    );
+    if (commitObject.status !== 0) fail('bypass commit not found in this repository');
     safeText(values.reason, 'reason');
     safeText(values['approved-by'], 'approved-by');
     const createdAt = new Date().toISOString();
@@ -162,14 +198,28 @@ if (command === 'record') {
 } else if (command === 'ack') {
     if (typeof values.id !== 'string' || !values.id) fail('ack requires --id');
     safeText(values['review-task'], 'review-task');
+    if (!isFullHash(values['packet-hash'])) fail('ack requires a full 64-hex --packet-hash');
     const rows = readRows(file);
-    if (!rows.some((row) => row.schema === SCHEMA && row.id === values.id)) {
-        fail(`bypass id not found: ${values.id}`);
-    }
+    const record = rows.find((row) => row.schema === SCHEMA && row.id === values.id);
+    if (!record) fail(`bypass id not found: ${values.id}`);
+    if (!isFullSha(record.commit)) fail('bypass record has no valid commit');
+    const review = readLedger().find((row) => (
+        row.task_id === values['review-task']
+        && row.packet_hash === values['packet-hash']
+        && row.verdict === 'PASS'
+        && isFullSha(row.head_sha)
+    ));
+    if (!review) fail('no matching PASS ledger row for the review task/packet');
+    const covered = spawnSync(
+        'git', ['merge-base', '--is-ancestor', record.commit, review.head_sha],
+        { cwd: ROOT, encoding: 'utf8' },
+    );
+    if (covered.status !== 0) fail('bypass commit is not covered by the review head');
     appendRow(file, {
         schema: ACK_SCHEMA,
         id: values.id,
         review_task: values['review-task'],
+        packet_hash: values['packet-hash'],
         acked_at: new Date().toISOString(),
     });
     process.stdout.write(`acked bypass ${values.id}\n`);
@@ -189,11 +239,12 @@ if (command === 'record') {
     const pending = pendingSet(readRows(file));
     for (const row of pending) {
         process.stdout.write(
-            `${row.id} ${row.action} ${row.commit.slice(0, 12)} ${row.approved_by}\n`,
+            `${row.id} ${row.action} ${row.commit.slice(0, 12)} `
+            + `${row.approved_by} ${row.reason}\n`,
         );
     }
     process.stdout.write(`${pending.length} pending bypass${pending.length === 1 ? '' : 'es'}\n`);
     if (pending.length > 0) process.exit(1);
 } else {
-    fail('usage: review-bypass.mjs record --action commit|push --commit <sha> --reason <text> --approved-by <name> | ack --id <id> --review-task <task> | list [--pending] | check');
+    fail('usage: review-bypass.mjs record --action commit|push --commit <sha> --reason <text> --approved-by <name> | ack --id <id> --review-task <task> --packet-hash <sha256> | list [--pending] | check');
 }

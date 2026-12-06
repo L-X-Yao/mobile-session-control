@@ -129,7 +129,8 @@ candidate in a 0600 record under the git common directory. `close` releases it;
 `status` prints it. A no-base packet cannot be frozen. Replacing an active
 freeze requires `--supersede --approved-by <user> --reason <text>`; a missing
 approval or reason is rejected and the replacement is recorded in the freeze
-record.
+history. `--approved-by` is an operator declaration, not authenticated user
+authorization.
 
 `npm run hooks:install` installs local process hooks:
 
@@ -160,7 +161,11 @@ bypasses a gate must record it with
 The record is append-only in the git common directory (0600). `list --pending`
 shows unreviewed bypasses and `check` exits non-zero while any remain; the next
 review acknowledges each with `npm run review:bypass -- ack --id <id>
---review-task <task>`.
+--review-task <task> --packet-hash <sha256>`, which must match a PASS ledger row
+whose head covers the bypass commit. The pre-commit hook writes a marker and the
+post-commit hook auto-records a missing marker as an unrecorded bypass; a
+bypassed push has no post-push hook and must be recorded manually. `approved-by`
+is an operator declaration, not authenticated authorization.
 
 ## Severity and resolution
 

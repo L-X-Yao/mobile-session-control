@@ -34,10 +34,25 @@ const hooks = {
     'pre-commit': '#!/bin/sh\n'
         + `# ${MARKER}\n`
         + 'node "$(git rev-parse --show-toplevel)/scripts/review-freeze.mjs" check-commit || exit $?\n'
-        + 'exec node "$(git rev-parse --show-toplevel)/scripts/precommit.mjs"\n',
+        + 'node "$(git rev-parse --show-toplevel)/scripts/precommit.mjs" || exit $?\n'
+        + 'marker="$(git rev-parse --git-path review-hook-ok)"\n'
+        + 'git rev-parse HEAD > "$marker" 2>/dev/null || true\n',
     'pre-merge-commit': '#!/bin/sh\n'
         + `# ${MARKER}\n`
-        + 'exec node "$(git rev-parse --show-toplevel)/scripts/review-freeze.mjs" check-commit\n',
+        + 'node "$(git rev-parse --show-toplevel)/scripts/review-freeze.mjs" check-commit || exit $?\n'
+        + 'marker="$(git rev-parse --git-path review-hook-ok)"\n'
+        + 'git rev-parse HEAD > "$marker" 2>/dev/null || true\n',
+    'post-commit': '#!/bin/sh\n'
+        + `# ${MARKER}\n`
+        + 'marker="$(git rev-parse --git-path review-hook-ok)"\n'
+        + 'old=""\n'
+        + 'if [ -f "$marker" ]; then old="$(cat "$marker")"; rm -f "$marker"; fi\n'
+        + 'parent="$(git rev-parse HEAD^ 2>/dev/null || true)"\n'
+        + 'if [ "$old" != "$parent" ]; then\n'
+        + '  node "$(git rev-parse --show-toplevel)/scripts/review-bypass.mjs" record '
+        + '--action commit --commit "$(git rev-parse HEAD)" '
+        + '--reason "unrecorded --no-verify" --approved-by UNKNOWN\n'
+        + 'fi\n',
     'pre-push': '#!/bin/sh\n'
         + `# ${MARKER}\n`
         + 'exec node "$(git rev-parse --show-toplevel)/scripts/review-freeze.mjs" check-push\n',

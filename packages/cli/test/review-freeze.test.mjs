@@ -20,6 +20,7 @@ const FREEZE = fileURLToPath(new URL('../../../scripts/review-freeze.mjs', impor
 const SCAN = fileURLToPath(
     new URL('../../../scripts/review-content-scan.mjs', import.meta.url),
 );
+const BYPASS = fileURLToPath(new URL('../../../scripts/review-bypass.mjs', import.meta.url));
 const INSTALL_HOOKS = fileURLToPath(
     new URL('../../../scripts/install-hooks.mjs', import.meta.url),
 );
@@ -36,6 +37,7 @@ function fixture() {
         [REVIEW_LIB, 'review-packet-lib.mjs'],
         [WORKFLOW_RULES, 'workflow-rules.mjs'],
         [SCAN, 'review-content-scan.mjs'],
+        [BYPASS, 'review-bypass.mjs'],
         [LEDGER, 'review-ledger.mjs'],
         [FREEZE, 'review-freeze.mjs'],
         [INSTALL_HOOKS, 'install-hooks.mjs'],
@@ -76,6 +78,7 @@ function fixture() {
         git,
         common,
         freeze: path.join(common, 'review-freeze.json'),
+        history: path.join(common, 'review-freeze-history.jsonl'),
         ledger: path.join(common, 'review-ledger.jsonl'),
     };
 }
@@ -167,7 +170,7 @@ function pushLine(ref, sha) {
 }
 
 test('review freeze opens, blocks commits, and supersedes', () => {
-    const { dir, files, freeze } = fixture();
+    const { dir, files, common, freeze } = fixture();
     try {
         const packet = packetFixture(dir);
         const packetFile = writeJson(files, 'packet.json', packet);
@@ -181,7 +184,13 @@ test('review freeze opens, blocks commits, and supersedes', () => {
         assert.equal(blocked.status, 2);
         assert.match(blocked.stderr, /commit blocked/);
 
-        const closed = runFreeze(dir, ['close']);
+        const noVerdictClose = runFreeze(dir, ['close']);
+        assert.equal(noVerdictClose.status, 2);
+        assert.match(noVerdictClose.stderr, /recorded verdict/);
+        const closed = runFreeze(dir, [
+            'close', '--supersede', '--approved-by', 'test-user',
+            '--reason', 'test close',
+        ]);
         assert.equal(closed.status, 0, closed.stderr);
         const allowed = runFreeze(dir, ['check-commit']);
         assert.equal(allowed.status, 0, allowed.stderr);
@@ -219,11 +228,30 @@ test('review freeze opens, blocks commits, and supersedes', () => {
         const noApproval = runFreeze(dir, ['open', '--packet', otherFile, '--supersede']);
         assert.equal(noApproval.status, 2);
         assert.match(noApproval.stderr, /approved-by/);
+        const bidi = runFreeze(dir, [
+            'open', '--packet', otherFile, '--supersede',
+            '--approved-by', 'test-user', '--reason', 'bad\u202ereason',
+        ]);
+        assert.equal(bidi.status, 2);
+        assert.match(bidi.stderr, /control characters/);
         const superseded = runFreeze(dir, [
             'open', '--packet', otherFile, '--supersede',
             '--approved-by', 'test-user', '--reason', 'test supersede',
         ]);
         assert.equal(superseded.status, 0, superseded.stderr);
+        const closedSupersede = runFreeze(dir, [
+            'close', '--supersede', '--approved-by', 'test-user',
+            '--reason', 'close supersede',
+        ]);
+        assert.equal(closedSupersede.status, 0, closedSupersede.stderr);
+        const history = fs.readFileSync(
+            path.join(common, 'review-freeze-history.jsonl'), 'utf8',
+        ).trim().split('\n').map(JSON.parse);
+        assert.ok(history.some((row) => (
+            row.action === 'supersede-close'
+            && row.approved_by === 'test-user'
+            && row.reason === 'close supersede'
+        )));
     } finally {
         fs.rmSync(dir, { recursive: true, force: true });
         fs.rmSync(files, { recursive: true, force: true });
@@ -668,10 +696,12 @@ test('install hooks adds freeze checks to pre-commit and pre-push', () => {
         const hooks = git('rev-parse', '--git-path', 'hooks');
         const preCommit = fs.readFileSync(path.join(dir, hooks, 'pre-commit'), 'utf8');
         const preMerge = fs.readFileSync(path.join(dir, hooks, 'pre-merge-commit'), 'utf8');
+        const postCommit = fs.readFileSync(path.join(dir, hooks, 'post-commit'), 'utf8');
         const prePush = fs.readFileSync(path.join(dir, hooks, 'pre-push'), 'utf8');
         assert.match(preCommit, /review-freeze\.mjs" check-commit/);
         assert.match(preCommit, /precommit\.mjs/);
         assert.match(preMerge, /review-freeze\.mjs" check-commit/);
+        assert.match(postCommit, /review-bypass\.mjs" record/);
         assert.match(prePush, /review-freeze\.mjs" check-push/);
 
         const packetFile = writeJson(files, 'packet.json', packetFixture(dir));
@@ -692,5 +722,31 @@ test('install hooks adds freeze checks to pre-commit and pre-push', () => {
     } finally {
         fs.rmSync(dir, { recursive: true, force: true });
         fs.rmSync(files, { recursive: true, force: true });
+    }
+});
+
+test('post-commit records an unrecorded --no-verify commit', () => {
+    const { dir, git } = fixture();
+    try {
+        const installed = spawnSync(process.execPath, [
+            path.join(dir, 'scripts', 'install-hooks.mjs'),
+        ], { cwd: dir, encoding: 'utf8' });
+        assert.equal(installed.status, 0, installed.stderr);
+        fs.writeFileSync(path.join(dir, 'normal.txt'), 'normal\n');
+        git('add', 'normal.txt');
+        git('commit', '-m', 'normal');
+        fs.writeFileSync(path.join(dir, 'bypass.txt'), 'bypass\n');
+        git('add', 'bypass.txt');
+        const bypassCommit = spawnSync('git', ['commit', '--no-verify', '-m', 'bypass'], {
+            cwd: dir, encoding: 'utf8',
+        });
+        assert.equal(bypassCommit.status, 0, bypassCommit.stderr);
+        const check = spawnSync(process.execPath, [
+            path.join(dir, 'scripts', 'review-bypass.mjs'), 'check',
+        ], { cwd: dir, encoding: 'utf8' });
+        assert.equal(check.status, 1);
+        assert.match(check.stdout, /unrecorded --no-verify/);
+    } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
     }
 });
