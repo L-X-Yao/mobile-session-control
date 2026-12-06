@@ -184,9 +184,23 @@ if (briefArg) {
     if (blockedStagedFile(relative)) {
         fail('brief points at a private or runtime path');
     }
+    let real;
+    try {
+        real = fs.realpathSync(full);
+    } catch {
+        fail('cannot read brief');
+    }
+    const realRoot = fs.realpathSync(ROOT);
+    const realRelative = path.relative(realRoot, real);
+    if (!realRelative || realRelative.startsWith('..') || path.isAbsolute(realRelative)) {
+        fail('brief must resolve inside the repository');
+    }
+    if (blockedStagedFile(realRelative)) {
+        fail('brief points at a private or runtime path');
+    }
     let content;
     try {
-        content = fs.readFileSync(full);
+        content = fs.readFileSync(real);
     } catch {
         fail('cannot read brief');
     }

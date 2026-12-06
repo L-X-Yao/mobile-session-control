@@ -185,6 +185,15 @@ test('review packet pins a committed branch to a clean base diff', () => {
         ], { cwd: dir, encoding: 'utf8' });
         assert.equal(briefPacket.status, 2);
         assert.doesNotMatch(briefPacket.stderr, /\.local/);
+
+        fs.mkdirSync(path.join(dir, 'docs'), { recursive: true });
+        fs.symlinkSync('../.local/brief.md', path.join(dir, 'docs', 'brief.md'));
+        const symlinkBrief = spawnSync(process.execPath, [
+            path.join(dir, 'scripts', 'review-packet.mjs'), '--json',
+            '--brief', 'docs/brief.md', '--task-id', 'msc-test-brief-link',
+        ], { cwd: dir, encoding: 'utf8' });
+        assert.equal(symlinkBrief.status, 2);
+        assert.doesNotMatch(symlinkBrief.stderr, /\.local/);
     } finally {
         fs.rmSync(dir, { recursive: true, force: true });
         if (outDir) fs.rmSync(outDir, { recursive: true, force: true });
