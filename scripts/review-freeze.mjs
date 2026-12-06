@@ -299,6 +299,46 @@ function checkCommit() {
     fail(`commit blocked: review frozen for ${freeze.task_id}; close --supersede before committing`);
 }
 
+function readRowJson(file) {
+    if (typeof file !== 'string' || !file) return null;
+    let stat;
+    try {
+        stat = fs.lstatSync(file);
+    } catch {
+        return null;
+    }
+    if (!stat.isFile() || stat.isSymbolicLink()) return null;
+    try {
+        return JSON.parse(fs.readFileSync(file, 'utf8'));
+    } catch {
+        return null;
+    }
+}
+
+function testLogOk(row) {
+    if (typeof row.test_log_path !== 'string' || !row.test_log_path) return false;
+    const full = path.isAbsolute(row.test_log_path)
+        ? row.test_log_path
+        : path.resolve(ROOT, row.test_log_path);
+    let stat;
+    try {
+        stat = fs.lstatSync(full);
+    } catch {
+        return false;
+    }
+    if (!stat.isFile() || stat.isSymbolicLink()) return false;
+    if (stat.uid !== process.getuid()) return false;
+    if ((stat.mode & 0o077) !== 0) return false;
+    let content;
+    try {
+        content = fs.readFileSync(full);
+    } catch {
+        return false;
+    }
+    const hash = sha256(content);
+    return hash === row.test_log_sha256 && hash === row.gate?.sha;
+}
+
 function gateOk(row) {
     if (!row || typeof row !== 'object' || Array.isArray(row)) return false;
     if (row.project !== 'msc' || row.verdict !== 'PASS') return false;
@@ -328,14 +368,46 @@ function gateOk(row) {
     }
     if (row.gate_sha !== sha256(canonical(gate))) return false;
     if (row.test_log_sha256 !== gate.sha) return false;
-    return true;
+    const packet = readRowJson(row.packet_path);
+    if (!packet
+        || packet.packet_hash !== row.packet_hash
+        || packetHash(packet) !== row.packet_hash
+        || packet.project !== row.project
+        || packet.task_id !== row.task_id
+        || packet.head_sha !== row.head_sha
+        || packet.head_tree !== row.head_tree
+        || packet.merge_base !== row.merge_base
+        || packet.diff_sha256 !== row.diff_sha256
+        || !packet.gate
+        || sha256(canonical(packet.gate)) !== row.gate_sha
+        || packet.gate.sha !== row.test_log_sha256
+        || packet.test?.log_path !== row.test_log_path) {
+        return false;
+    }
+    const verdict = readRowJson(row.verdict_path);
+    if (!verdict
+        || verdict.packet_hash !== row.packet_hash
+        || verdict.task_id !== row.task_id
+        || verdict.model !== row.model
+        || verdict.session !== row.session
+        || verdict.verdict !== row.verdict
+        || verdict.review_kind !== row.review_kind
+        || sha256(canonical(verdict)) !== row.verdict_hash) {
+        return false;
+    }
+    if (treeOf(row.head_sha) !== row.head_tree) return false;
+    const reviewedDiff = git(['diff', '--binary', '--full-index', row.merge_base, row.head_sha]);
+    if (reviewedDiff.status !== 0 || sha256(reviewedDiff.stdout) !== row.diff_sha256) {
+        return false;
+    }
+    return testLogOk(row);
 }
 
 function latestRows(rows) {
     const latest = new Map();
     for (const row of rows) {
         if (!row || typeof row !== 'object') continue;
-        const key = `${row.packet_hash}\0${row.session}\0${row.model}`;
+        const key = `${row.task_id}\0${row.head_sha}\0${row.session}\0${row.model}`;
         latest.set(key, row);
     }
     return [...latest.values()];
@@ -361,15 +433,17 @@ function tipMatches(row, tip) {
 
 function pushAllowed(tip) {
     const rows = latestRows(readLedgerRows());
-    const packets = new Map();
+    const candidates = new Map();
     for (const row of rows) {
-        if (!row.packet_hash) continue;
-        if (!packets.has(row.packet_hash)) packets.set(row.packet_hash, []);
-        packets.get(row.packet_hash).push(row);
+        if (typeof row.task_id !== 'string' || !row.task_id || !isFullSha(row.head_sha)) continue;
+        const key = `${row.task_id}\0${row.head_sha}`;
+        if (!candidates.has(key)) candidates.set(key, []);
+        candidates.get(key).push(row);
     }
-    for (const packetRows of packets.values()) {
-        if (packetRows.some((row) => !gateOk(row))) continue;
-        if (packetRows.some((row) => tipMatches(row, tip))) return true;
+    for (const candidateRows of candidates.values()) {
+        // A later FAIL/NO_GO/STALE on any regenerated packet blocks this head.
+        if (candidateRows.some((row) => !gateOk(row))) continue;
+        if (candidateRows.some((row) => tipMatches(row, tip))) return true;
     }
     return false;
 }

@@ -239,6 +239,36 @@ function appendEntry(file, entry) {
     });
 }
 
+function checkTestLog(packet) {
+    const test = packet.test;
+    if (!test || typeof test.log_path !== 'string' || !test.log_path) {
+        fail('test log path is missing');
+    }
+    const full = path.isAbsolute(test.log_path)
+        ? test.log_path
+        : path.resolve(ROOT, test.log_path);
+    let stat;
+    try {
+        stat = fs.lstatSync(full);
+    } catch {
+        fail('test log is missing');
+    }
+    if (!stat.isFile() || stat.isSymbolicLink()) {
+        fail('test log must be a regular file');
+    }
+    if (stat.uid !== process.getuid()) fail('test log is not owned by this user');
+    if ((stat.mode & 0o077) !== 0) fail('test log permissions must be 0600');
+    let content;
+    try {
+        content = fs.readFileSync(full);
+    } catch {
+        fail('test log cannot be read');
+    }
+    const hash = sha256(content);
+    if (hash !== test.log_sha256) fail('test log hash does not match');
+    if (hash !== packet.gate.sha) fail('test log does not match the gate sha');
+}
+
 function validateGate(packet) {
     const gate = packet.gate;
     if (!gate || typeof gate !== 'object' || Array.isArray(gate)) {
@@ -271,6 +301,7 @@ function validateGate(packet) {
     if (!test || test.exit_code !== 0) fail('PASS requires green test evidence');
     if (!isFullHash(test.log_sha256)) fail('test log hash is invalid');
     if (test.log_sha256 !== gate.sha) fail('gate sha does not match the test log');
+    checkTestLog(packet);
 }
 
 function validate(packet, verdict, storedHash) {
@@ -440,7 +471,7 @@ function validate(packet, verdict, storedHash) {
     }
 }
 
-function makeEntry(packet, verdict, storedHash) {
+function makeEntry(packet, verdict, storedHash, paths) {
     const env = packet.env_lock || {};
     const toolchainLock = env.toolchain ?? null;
     const findingDetails = verdict.findings.map((finding) => ({
@@ -459,6 +490,8 @@ function makeEntry(packet, verdict, storedHash) {
     return {
         project: packet.project,
         task_id: packet.task_id,
+        packet_path: paths.packet,
+        verdict_path: paths.verdict,
         diff_sha256: packet.diff_sha256,
         base_tree: packet.base_tree ?? null,
         merge_base: packet.merge_base ?? null,
@@ -488,6 +521,7 @@ function makeEntry(packet, verdict, storedHash) {
         gate_result: packet.gate?.result ?? null,
         test_exit_code: packet.test?.exit_code ?? null,
         test_log_sha256: packet.test?.log_sha256 ?? null,
+        test_log_path: packet.test?.log_path ?? null,
         freeze_mode: packet.freeze_mode ?? null,
         signed_at: verdict.signed_at || new Date().toISOString(),
     };
@@ -529,7 +563,10 @@ if (command === 'append') {
     if (!storedHash) fail('packet has no packet_hash');
     if (packetHash(packet) !== storedHash) fail('packet_hash does not match packet content');
     validate(packet, verdict, storedHash);
-    const entry = makeEntry(packet, verdict, storedHash);
+    const entry = makeEntry(packet, verdict, storedHash, {
+        packet: path.resolve(values.packet),
+        verdict: path.resolve(values.verdict),
+    });
     const file = values.file ? path.resolve(values.file) : defaultLedgerFile();
     appendEntry(file, entry);
 } else if (command === 'query') {

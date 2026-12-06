@@ -70,7 +70,9 @@ Add `--json` for the machine-readable `review-packet/2` object; `--out <path>`
 also writes it owner-only and refuses to overwrite an existing packet. The
 JSON packet pins full base/head tree SHAs, the worktree state, test evidence and
 a canonical `packet_hash`; text output remains the default.
-`--json --with-tests` records the test exit code, counts and log hash.
+`--json --with-tests --out <path>` records the test exit code, counts and log
+hash, and writes the raw test log to `<path>.test.log` (0600), referenced by
+`test.log_path`.
 
 If the implementer changes the patch after review, regenerate the packet and
 request a re-review. Reviewing an older `HEAD` does not cover newer changes.
@@ -99,10 +101,12 @@ The default ledger is
 `$(git rev-parse --path-format=absolute --git-common-dir)/review-ledger.jsonl`.
 It is private machine state: owner-only (0600), append-only, never committed and
 never copied into public docs. The command recomputes `packet_hash`, rejects a
-PASS on a provisional packet, rejects an invalid packet gate on PASS, rejects a
-`fixed` finding without a resolvable `fail_first_commit`, and deduplicates an
-identical packet/model/session/verdict row. `query` filters with `--diff-sha`,
-`--model` or `--task-id`.
+PASS on a provisional packet, rejects an invalid packet gate on PASS (including
+a missing or mismatched 0600 test log), rejects a `fixed` finding without a
+resolvable `fail_first_commit`, and deduplicates an identical
+packet/model/session/verdict row. Each row stores the packet, verdict and test
+log paths so the push hook can re-verify them. `query` filters with
+`--diff-sha`, `--model` or `--task-id`.
 
 The review reply carries the shared review block with the project additions
 `schema`, `packet_hash`, `diff_sha256`, `model`, `session`, `review_kind` and
@@ -121,11 +125,14 @@ frozen.
 
 - `pre-commit` and `pre-merge-commit` reject a new commit or merge commit while
   the current candidate branch is frozen; close or supersede the freeze first.
-- `pre-push` requires the latest ledger verdict for each reviewer to be PASS,
-  with a green packet gate (non-empty steps, bound log hash and unexpired), no
-  open high/medium finding, and the pushed tip to be either the reviewed head or
-  a merge of exactly the reviewed head and base. It also rejects non-fast-forward
-  pushes, branch/tag deletion and tag pushes; those need explicit user approval.
+- `pre-push` requires the latest ledger verdict for each
+  task/head/reviewer/model to be PASS, so a regenerated packet's later
+  FAIL/NO_GO/STALE supersedes an older PASS on the same head. The gate must be
+  green (non-empty steps, bound non-expired test log, packet/verdict paths
+  re-verified), no open high/medium finding may remain, and the pushed tip must
+  be either the reviewed head or a merge of exactly the reviewed head and base.
+  Non-fast-forward pushes, branch/tag deletion and tag pushes are rejected;
+  those need explicit user approval.
 
 Hooks are local process controls. `--no-verify` bypasses them and is not user
 approval.

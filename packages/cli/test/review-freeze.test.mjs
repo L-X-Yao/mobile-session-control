@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { packetHash } from '../../../scripts/review-packet-lib.mjs';
+import { packetHash, sha256 } from '../../../scripts/review-packet-lib.mjs';
 
 const REVIEW = fileURLToPath(new URL('../../../scripts/review-packet.mjs', import.meta.url));
 const REVIEW_LIB = fileURLToPath(
@@ -77,8 +77,11 @@ function packetFixture(dir, taskId = 'msc-test-freeze') {
     return JSON.parse(result.stdout);
 }
 
-function withGate(packet) {
-    const log = 'a'.repeat(64);
+function withGate(packet, files) {
+    const logPath = path.join(files, `gate-${packet.task_id}.log`);
+    fs.writeFileSync(logPath, 'gate log\n', { mode: 0o600 });
+    fs.chmodSync(logPath, 0o600);
+    const log = sha256(fs.readFileSync(logPath));
     const gated = {
         ...packet,
         test: {
@@ -90,6 +93,7 @@ function withGate(packet) {
             ran_by: 'implementer',
             evidence_level: 'offline',
             log_sha256: log,
+            log_path: logPath,
         },
         gate: {
             name: 'offline-tests',
@@ -211,7 +215,7 @@ test('review freeze opens, blocks commits, and supersedes', () => {
 test('review freeze push gate requires PASS, gate, fast-forward and exact tip', () => {
     const { dir, files, git } = fixture();
     try {
-        const packet = withGate(packetFixture(dir));
+        const packet = withGate(packetFixture(dir), files);
         const packetFile = writeJson(files, 'packet.json', packet);
         const verdictFile = writeJson(files, 'verdict.json', verdictFor(packet));
         const ledger = appendVerdict(dir, packetFile, verdictFile);
@@ -276,7 +280,7 @@ test('review freeze push gate requires PASS, gate, fast-forward and exact tip', 
 test('review freeze rejects hidden history and unreviewed merge parents', () => {
     const hidden = fixture();
     try {
-        const packet = withGate(packetFixture(hidden.dir));
+        const packet = withGate(packetFixture(hidden.dir), hidden.files);
         const packetFile = writeJson(hidden.files, 'packet.json', packet);
         const verdictFile = writeJson(hidden.files, 'verdict.json', verdictFor(packet));
         assert.equal(appendVerdict(hidden.dir, packetFile, verdictFile).status, 0);
@@ -304,7 +308,7 @@ test('review freeze rejects hidden history and unreviewed merge parents', () => 
 
     const ours = fixture();
     try {
-        const packet = withGate(packetFixture(ours.dir));
+        const packet = withGate(packetFixture(ours.dir), ours.files);
         const packetFile = writeJson(ours.files, 'packet.json', packet);
         const verdictFile = writeJson(ours.files, 'verdict.json', verdictFor(packet));
         assert.equal(appendVerdict(ours.dir, packetFile, verdictFile).status, 0);
@@ -348,7 +352,7 @@ test('review freeze rejects a PASS row without a green gate', () => {
 test('review freeze uses the latest verdict for each reviewer', () => {
     const { dir, files } = fixture();
     try {
-        const packet = withGate(packetFixture(dir));
+        const packet = withGate(packetFixture(dir), files);
         const packetFile = writeJson(files, 'packet.json', packet);
         const passFile = writeJson(files, 'pass.json', verdictFor(packet));
         assert.equal(appendVerdict(dir, packetFile, passFile).status, 0);
@@ -367,6 +371,41 @@ test('review freeze uses the latest verdict for each reviewer', () => {
         assert.equal(appendVerdict(dir, packetFile, noGoFile).status, 0);
         const blocked = runFreeze(
             dir, ['check-push'], pushLine('refs/heads/feature', packet.head_sha),
+        );
+        assert.equal(blocked.status, 2);
+        assert.match(blocked.stderr, /push blocked/);
+    } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+        fs.rmSync(files, { recursive: true, force: true });
+    }
+});
+
+test('review freeze lets a regenerated-packet NO_GO supersede the old PASS', () => {
+    const { dir, files } = fixture();
+    try {
+        const first = withGate(packetFixture(dir), files);
+        const firstFile = writeJson(files, 'first.json', first);
+        const firstVerdict = writeJson(files, 'first-verdict.json', verdictFor(first));
+        assert.equal(appendVerdict(dir, firstFile, firstVerdict).status, 0);
+
+        const second = withGate(packetFixture(dir), files);
+        assert.notEqual(second.packet_hash, first.packet_hash);
+        const secondFile = writeJson(files, 'second.json', second);
+        const secondVerdict = writeJson(files, 'second-verdict.json', verdictFor(second, {
+            verdict: 'NO_GO',
+            findings: [{
+                id: 'H1',
+                severity: 'high',
+                file: 'feature.txt:1',
+                evidence: 'regenerated packet later review',
+                status: 'open',
+                fixed: '',
+                fail_first_commit: '',
+            }],
+        }));
+        assert.equal(appendVerdict(dir, secondFile, secondVerdict).status, 0);
+        const blocked = runFreeze(
+            dir, ['check-push'], pushLine('refs/heads/feature', second.head_sha),
         );
         assert.equal(blocked.status, 2);
         assert.match(blocked.stderr, /push blocked/);
@@ -424,7 +463,7 @@ test('review freeze rejects forged or malformed ledger rows', () => {
 test('review ledger rejects an invalid gate on PASS', () => {
     const { dir, files } = fixture();
     try {
-        const packet = withGate(packetFixture(dir));
+        const packet = withGate(packetFixture(dir), files);
         const bad = {
             ...packet,
             gate: { ...packet.gate, steps: [] },
