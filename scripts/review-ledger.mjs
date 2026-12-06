@@ -314,6 +314,84 @@ function validateGate(packet) {
     checkTestLog(packet);
 }
 
+function validateCore(packet, verdict, storedHash) {
+    if (packet.schema !== 'review-packet/2') {
+        fail(`unsupported packet schema: ${String(packet.schema)}`);
+    }
+    if (packet.project !== 'msc') fail('packet project must be msc');
+    safeText(packet.project, 'packet.project');
+    safeText(packet.task_id, 'packet.task_id');
+    if (!isFullHash(storedHash) || packetHash(packet) !== storedHash) {
+        fail('packet_hash does not match packet content');
+    }
+    if (!isFullHash(packet.diff_sha256)) fail('packet diff_sha256 is not a full sha256');
+    if (!['code', 'evidence'].includes(packet.review_kind)) {
+        fail(`unsupported packet review_kind: ${String(packet.review_kind)}`);
+    }
+    if (verdict.schema !== 'review-verdict/2') {
+        fail(`unsupported verdict schema: ${String(verdict.schema)}`);
+    }
+    const required = [
+        'task_id', 'packet_hash', 'diff_sha256', 'model', 'session',
+        'review_kind', 'verdict', 'findings',
+    ];
+    const missing = required.filter((key) => !(key in verdict));
+    if (missing.length > 0) fail(`verdict missing fields: ${missing.join(', ')}`);
+    safeText(verdict.task_id, 'verdict.task_id');
+    safeText(verdict.model, 'verdict.model');
+    safeText(verdict.session, 'verdict.session');
+    if (verdict.signed_at !== undefined && verdict.signed_at !== null) {
+        safeText(verdict.signed_at, 'verdict.signed_at');
+    }
+    if (verdict.packet_hash !== storedHash) fail('verdict packet_hash does not match packet');
+    if (verdict.task_id !== packet.task_id) fail('verdict task_id does not match packet');
+    if (!isFullHash(verdict.diff_sha256)) fail('verdict diff_sha256 is not a full sha256');
+    if (verdict.diff_sha256 !== packet.diff_sha256) fail('verdict diff_sha256 does not match packet');
+    if (verdict.review_kind !== packet.review_kind) fail('verdict review_kind does not match packet');
+    if (!ALLOWED_VERDICTS.has(verdict.verdict)) {
+        fail(`verdict '${verdict.verdict}' is not allowed`);
+    }
+    if (!Array.isArray(verdict.findings)) fail('verdict findings must be an array');
+    if (verdict.verdict === 'PASS' && packet.worktree === 'provisional') {
+        fail('PASS is not allowed for a provisional packet');
+    }
+    for (let index = 0; index < verdict.findings.length; index += 1) {
+        const finding = verdict.findings[index];
+        if (!finding || typeof finding !== 'object' || Array.isArray(finding)) {
+            fail(`finding[${index}] must be an object`);
+        }
+        for (const key of ['id', 'severity', 'file', 'evidence']) {
+            if (!finding[key]) fail(`finding[${index}] missing ${key}`);
+        }
+        safeText(finding.id, `finding[${index}].id`);
+        safeText(finding.file, `finding[${index}].file`);
+        if (!['high', 'medium', 'low'].includes(finding.severity)) {
+            fail(`finding[${index}] bad severity: ${finding.severity}`);
+        }
+        if (!finding.status) fail(`finding[${index}] missing status`);
+        if (!['open', 'fixed', 'declined'].includes(finding.status)) {
+            fail(`finding[${index}] bad status: ${finding.status}`);
+        }
+        if (finding.status === 'fixed') {
+            if (!finding.fail_first_commit) {
+                fail(`finding[${index}] fixed without fail_first_commit`);
+            }
+            if (!isFullSha(finding.fail_first_commit)) {
+                fail(`finding[${index}] fail_first_commit is not a full 40-hex SHA`);
+            }
+        }
+    }
+    if (verdict.verdict === 'PASS') {
+        const blocking = verdict.findings.filter((finding) => (
+            finding.status === 'open'
+            && (finding.severity === 'high' || finding.severity === 'medium')
+        ));
+        if (blocking.length > 0) {
+            fail(`PASS with ${blocking.length} open high/medium finding(s)`);
+        }
+    }
+}
+
 function validate(packet, verdict, storedHash) {
     if (packet.schema !== 'review-packet/2') {
         fail(`unsupported packet schema: ${String(packet.schema)}`);
@@ -550,6 +628,7 @@ try {
             'diff-sha': { type: 'string' },
             model: { type: 'string' },
             'task-id': { type: 'string' },
+            repo: { type: 'boolean' },
         },
     });
 } catch (error) {
@@ -580,6 +659,28 @@ if (command === 'append') {
     });
     const file = values.file ? path.resolve(values.file) : defaultLedgerFile();
     appendEntry(file, entry);
+} else if (command === 'verify') {
+    if (!values.packet || !values.verdict) {
+        fail('verify requires --packet <file> and --verdict <file>');
+    }
+    let packet;
+    let verdict;
+    try {
+        packet = loadJson(values.packet, 'packet');
+        verdict = loadJson(values.verdict, 'verdict');
+    } catch (error) {
+        fail(error.message);
+    }
+    const storedHash = packet.packet_hash;
+    if (!storedHash) fail('packet has no packet_hash');
+    if (values.repo) {
+        validate(packet, verdict, storedHash);
+    } else {
+        validateCore(packet, verdict, storedHash);
+    }
+    process.stdout.write(
+        `OK packet_hash=${storedHash.slice(0, 16)} verdict=${verdict.verdict}\n`,
+    );
 } else if (command === 'query') {
     const file = values.file ? path.resolve(values.file) : defaultLedgerFile();
     if (!checkLedgerFile(file)) fail(`ledger not found: ${file}`);
@@ -607,5 +708,5 @@ if (command === 'append') {
     }
     process.stdout.write(`${rows.length} entr${rows.length === 1 ? 'y' : 'ies'}\n`);
 } else {
-    fail('usage: review-ledger.mjs append --packet <file> --verdict <file> | query [--diff-sha <prefix>]');
+    fail('usage: review-ledger.mjs append|verify --packet <file> --verdict <file> [--repo] | query [--diff-sha <prefix>]');
 }

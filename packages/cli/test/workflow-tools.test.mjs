@@ -19,6 +19,9 @@ const REVIEW_LIB = fileURLToPath(
 const WORKFLOW_RULES = fileURLToPath(
     new URL('../../../scripts/workflow-rules.mjs', import.meta.url),
 );
+const SCAN = fileURLToPath(
+    new URL('../../../scripts/review-content-scan.mjs', import.meta.url),
+);
 
 test('workflow rules block nested private paths and non-regular modes', () => {
     assert.equal(
@@ -80,6 +83,7 @@ test('review packet pins a committed branch to a clean base diff', () => {
         fs.copyFileSync(
             WORKFLOW_RULES, path.join(dir, 'scripts', 'workflow-rules.mjs'),
         );
+        fs.copyFileSync(SCAN, path.join(dir, 'scripts', 'review-content-scan.mjs'));
         fs.writeFileSync(
             path.join(dir, 'scripts', 'verify.mjs'),
             'console.log("OK cli tests (1)");\nconsole.log("OK all offline checks");\n',
@@ -226,6 +230,40 @@ test('review packet pins a committed branch to a clean base diff', () => {
     } finally {
         fs.rmSync(dir, { recursive: true, force: true });
         if (outDir) fs.rmSync(outDir, { recursive: true, force: true });
+    }
+});
+
+test('review packet rejects sensitive content before writing', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'msc-review-secret-'));
+    try {
+        fs.mkdirSync(path.join(dir, 'scripts'));
+        fs.copyFileSync(REVIEW, path.join(dir, 'scripts', 'review-packet.mjs'));
+        fs.copyFileSync(REVIEW_LIB, path.join(dir, 'scripts', 'review-packet-lib.mjs'));
+        fs.copyFileSync(
+            WORKFLOW_RULES, path.join(dir, 'scripts', 'workflow-rules.mjs'),
+        );
+        fs.copyFileSync(SCAN, path.join(dir, 'scripts', 'review-content-scan.mjs'));
+        const git = (...args) => {
+            const result = spawnSync('git', args, { cwd: dir, encoding: 'utf8' });
+            assert.equal(result.status, 0, result.stderr);
+            return result.stdout.trim();
+        };
+        git('init', '-b', 'main');
+        git('config', 'user.email', 'test@example.invalid');
+        git('config', 'user.name', 'Test');
+        fs.writeFileSync(path.join(dir, 'base.txt'), 'base\n');
+        git('add', 'scripts', 'base.txt');
+        git('commit', '-m', 'base');
+        fs.writeFileSync(path.join(dir, 'secret.txt'), `AKIA${'A'.repeat(16)}\n`);
+        const packet = spawnSync(process.execPath, [
+            path.join(dir, 'scripts', 'review-packet.mjs'), '--json',
+            '--task-id', 'msc-test-secret',
+        ], { cwd: dir, encoding: 'utf8' });
+        assert.equal(packet.status, 2);
+        assert.match(packet.stderr, /sensitive content/);
+        assert.doesNotMatch(packet.stderr, /AKIA/);
+    } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
     }
 });
 

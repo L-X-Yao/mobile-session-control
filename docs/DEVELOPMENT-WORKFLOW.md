@@ -72,7 +72,10 @@ JSON packet pins full base/head tree SHAs, the worktree state, test evidence and
 a canonical `packet_hash`; text output remains the default.
 `--json --with-tests --out <path>` records the test exit code, counts and log
 hash, and writes the raw test log to `<path>.test.log` (0600), referenced by
-`test.log_path`.
+`test.log_path`. Before writing anything, the command scans the diff, changed
+files and test log for private keys, AWS/GitHub tokens, JWT, Bearer values, key
+assignments and 48-hex tokens; a hit rejects the packet without echoing the
+matched value.
 
 If the implementer changes the patch after review, regenerate the packet and
 request a re-review. Reviewing an older `HEAD` does not cover newer changes.
@@ -94,6 +97,11 @@ are not evidence and must not accumulate.
   leftover review worktree that is clean and merged.
 
 ## Review ledger
+
+Check a packet/verdict pair without writing anything with
+`npm run review:ledger -- verify --packet <packet.json> --verdict <verdict.json>`.
+The default verify is the cross-project spec check; add `--repo` for the strict
+msc Git/gate/file-binding check.
 
 Record a verdict with
 `npm run review:ledger -- append --packet <packet.json> --verdict <verdict.json>`.
@@ -118,8 +126,10 @@ The review reply carries the shared review block with the project additions
 
 `npm run review:freeze -- open --packet <packet.json>` freezes a clean committed
 candidate in a 0600 record under the git common directory. `close` releases it;
-`close --supersede` replaces it; `status` prints it. A no-base packet cannot be
-frozen.
+`status` prints it. A no-base packet cannot be frozen. Replacing an active
+freeze requires `--supersede --approved-by <user> --reason <text>`; a missing
+approval or reason is rejected and the replacement is recorded in the freeze
+record.
 
 `npm run hooks:install` installs local process hooks:
 
@@ -141,6 +151,16 @@ frozen.
 
 Hooks are local process controls. `--no-verify` bypasses them and is not user
 approval.
+
+## Bypass record
+
+Because Git does not run a hook when `--no-verify` is used, an operator who
+bypasses a gate must record it with
+`npm run review:bypass -- record --action commit|push --commit <sha> --reason <text> --approved-by <user>`.
+The record is append-only in the git common directory (0600). `list --pending`
+shows unreviewed bypasses and `check` exits non-zero while any remain; the next
+review acknowledges each with `npm run review:bypass -- ack --id <id>
+--review-task <task>`.
 
 ## Severity and resolution
 
@@ -190,8 +210,9 @@ packet. The reviewer confirms the fix and states whether any high/medium remain.
 | `npm test` | Syntax, tracked-path policy, secret/path scan, CLI tests |
 | `npm run precommit` | Reject staged private/runtime files, require a clean working tree, then run `npm test` |
 | `npm run review:packet` | Produce the pinned review packet; `--json`/`--out` emit the machine-readable packet |
-| `npm run review:ledger` | Append or query the private review ledger |
+| `npm run review:ledger` | Verify, append or query the private review ledger |
 | `npm run review:freeze` | Freeze, close or inspect the active candidate |
+| `npm run review:bypass` | Record, list or acknowledge a local `--no-verify` bypass |
 | `npm run scenario` | Offline fake-host end-to-end slice with a JSON report |
 | `npm run bench` | Offline latency/RSS benchmark against the fake host |
 | `npm run p0:gate` | Claude capability gate, offline test suite and the normal managed e2e |

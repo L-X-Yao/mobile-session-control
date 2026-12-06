@@ -17,6 +17,9 @@ const WORKFLOW_RULES = fileURLToPath(
 );
 const LEDGER = fileURLToPath(new URL('../../../scripts/review-ledger.mjs', import.meta.url));
 const FREEZE = fileURLToPath(new URL('../../../scripts/review-freeze.mjs', import.meta.url));
+const SCAN = fileURLToPath(
+    new URL('../../../scripts/review-content-scan.mjs', import.meta.url),
+);
 const INSTALL_HOOKS = fileURLToPath(
     new URL('../../../scripts/install-hooks.mjs', import.meta.url),
 );
@@ -32,6 +35,7 @@ function fixture() {
         [REVIEW, 'review-packet.mjs'],
         [REVIEW_LIB, 'review-packet-lib.mjs'],
         [WORKFLOW_RULES, 'workflow-rules.mjs'],
+        [SCAN, 'review-content-scan.mjs'],
         [LEDGER, 'review-ledger.mjs'],
         [FREEZE, 'review-freeze.mjs'],
         [INSTALL_HOOKS, 'install-hooks.mjs'],
@@ -212,7 +216,13 @@ test('review freeze opens, blocks commits, and supersedes', () => {
         const conflict = runFreeze(dir, ['open', '--packet', otherFile]);
         assert.equal(conflict.status, 2);
         assert.match(conflict.stderr, /active freeze/);
-        const superseded = runFreeze(dir, ['open', '--packet', otherFile, '--supersede']);
+        const noApproval = runFreeze(dir, ['open', '--packet', otherFile, '--supersede']);
+        assert.equal(noApproval.status, 2);
+        assert.match(noApproval.stderr, /approved-by/);
+        const superseded = runFreeze(dir, [
+            'open', '--packet', otherFile, '--supersede',
+            '--approved-by', 'test-user', '--reason', 'test supersede',
+        ]);
         assert.equal(superseded.status, 0, superseded.stderr);
     } finally {
         fs.rmSync(dir, { recursive: true, force: true });

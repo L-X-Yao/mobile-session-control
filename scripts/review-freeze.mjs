@@ -230,7 +230,12 @@ function readPacket(file) {
     return packet;
 }
 
-function openFreeze(file, supersede) {
+function requireSupersedeApproval(approvedBy, reason) {
+    safeText(approvedBy, 'approved-by');
+    safeText(reason, 'reason');
+}
+
+function openFreeze(file, supersede, approvedBy, reason) {
     const packet = readPacket(file);
     const currentHead = gitText(['rev-parse', 'HEAD'], 'HEAD');
     if (currentHead !== packet.head_sha) {
@@ -248,6 +253,7 @@ function openFreeze(file, supersede) {
             return;
         }
         if (!supersede) fail('an active freeze already exists; close or --supersede first');
+        requireSupersedeApproval(approvedBy, reason);
     }
     const freeze = {
         schema: FREEZE_SCHEMA,
@@ -260,20 +266,28 @@ function openFreeze(file, supersede) {
         created_at: new Date().toISOString(),
         closed_at: null,
         close_reason: null,
+        superseded_from: existing?.active ? existing.packet_hash : null,
+        approved_by: existing?.active ? approvedBy : null,
+        approval_reason: existing?.active ? reason : null,
     };
     writePrivate(freezeFile(), freeze);
     process.stdout.write(`frozen ${freeze.task_id} ${freeze.head_sha.slice(0, 7)}\n`);
 }
 
-function closeFreeze(reason, supersede) {
+function closeFreeze(reason, supersede, approvedBy) {
     const freeze = readFreeze();
     if (!freeze || !freeze.active) {
         process.stdout.write('no active freeze\n');
         return;
     }
+    if (supersede) requireSupersedeApproval(approvedBy, reason);
     freeze.active = false;
     freeze.closed_at = new Date().toISOString();
     freeze.close_reason = reason || (supersede ? 'superseded' : 'closed');
+    if (supersede) {
+        freeze.approved_by = approvedBy;
+        freeze.approval_reason = reason;
+    }
     writePrivate(freezeFile(), freeze);
     process.stdout.write(`closed ${freeze.task_id} (${freeze.close_reason})\n`);
 }
@@ -603,6 +617,7 @@ try {
         options: {
             packet: { type: 'string' },
             reason: { type: 'string' },
+            'approved-by': { type: 'string' },
             supersede: { type: 'boolean' },
         },
     });
@@ -614,9 +629,14 @@ const values = parsed.values;
 
 if (command === 'open') {
     if (!values.packet) fail('open requires --packet <file>');
-    openFreeze(values.packet, Boolean(values.supersede));
+    openFreeze(
+        values.packet,
+        Boolean(values.supersede),
+        values['approved-by'],
+        values.reason,
+    );
 } else if (command === 'close') {
-    closeFreeze(values.reason, Boolean(values.supersede));
+    closeFreeze(values.reason, Boolean(values.supersede), values['approved-by']);
 } else if (command === 'status') {
     statusFreeze();
 } else if (command === 'check-commit') {

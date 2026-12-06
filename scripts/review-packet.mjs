@@ -11,6 +11,7 @@ import { spawnSync } from 'node:child_process';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { blockedStagedFile, isSensitive } from './workflow-rules.mjs';
+import { scanBuffer, scanText } from './review-content-scan.mjs';
 import { packetHash, sha256 } from './review-packet-lib.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -286,22 +287,39 @@ if (withTests) {
         evidence_level: 'offline',
         log_sha256: sha256(`${testStdout}${testStderr}`),
     };
-    if (jsonMode && outPath) {
-        const logPath = path.resolve(`${outPath}.test.log`);
-        try {
-            fs.writeFileSync(logPath, `${testStdout}${testStderr}`, {
-                flag: 'wx',
-                mode: 0o600,
-            });
-            fs.chmodSync(logPath, 0o600);
-        } catch (error) {
-            fail(`cannot write test log: ${error.code || 'write error'}`);
-        }
-        const relative = path.relative(ROOT, logPath);
-        testEvidence.log_path = relative.startsWith('..') || path.isAbsolute(relative)
-            ? logPath
-            : relative;
+}
+
+const testLog = `${testStdout}${testStderr}`;
+const scanHits = new Set();
+for (const name of scanText(diffOutput)) scanHits.add(`diff:${name}`);
+for (const name of scanText(testLog)) scanHits.add(`test-log:${name}`);
+for (const file of files) {
+    let buffer;
+    try {
+        buffer = fs.readFileSync(path.join(ROOT, file));
+    } catch {
+        continue;
     }
+    for (const name of scanBuffer(buffer)) scanHits.add(`${file}:${name}`);
+}
+if (scanHits.size > 0) {
+    fail(`sensitive content detected (${[...scanHits].join(', ')})`);
+}
+if (jsonMode && outPath && withTests) {
+    const logPath = path.resolve(`${outPath}.test.log`);
+    try {
+        fs.writeFileSync(logPath, testLog, {
+            flag: 'wx',
+            mode: 0o600,
+        });
+        fs.chmodSync(logPath, 0o600);
+    } catch (error) {
+        fail(`cannot write test log: ${error.code || 'write error'}`);
+    }
+    const relative = path.relative(ROOT, logPath);
+    testEvidence.log_path = relative.startsWith('..') || path.isAbsolute(relative)
+        ? logPath
+        : relative;
 }
 
 function slug(value) {

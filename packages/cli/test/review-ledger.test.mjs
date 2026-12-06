@@ -16,6 +16,9 @@ const WORKFLOW_RULES = fileURLToPath(
     new URL('../../../scripts/workflow-rules.mjs', import.meta.url),
 );
 const LEDGER = fileURLToPath(new URL('../../../scripts/review-ledger.mjs', import.meta.url));
+const SCAN = fileURLToPath(
+    new URL('../../../scripts/review-content-scan.mjs', import.meta.url),
+);
 
 function fixture() {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'msc-review-ledger-'));
@@ -23,6 +26,7 @@ function fixture() {
     fs.copyFileSync(REVIEW, path.join(dir, 'scripts', 'review-packet.mjs'));
     fs.copyFileSync(REVIEW_LIB, path.join(dir, 'scripts', 'review-packet-lib.mjs'));
     fs.copyFileSync(WORKFLOW_RULES, path.join(dir, 'scripts', 'workflow-rules.mjs'));
+    fs.copyFileSync(SCAN, path.join(dir, 'scripts', 'review-content-scan.mjs'));
     fs.copyFileSync(LEDGER, path.join(dir, 'scripts', 'review-ledger.mjs'));
     const git = (...args) => {
         const result = spawnSync('git', args, { cwd: dir, encoding: 'utf8' });
