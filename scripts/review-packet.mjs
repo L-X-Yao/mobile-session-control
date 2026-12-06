@@ -270,11 +270,12 @@ if (withTests) {
         }
         fail('tests failed', verify.status || 1);
     }
-    const pass = `${testStdout}${testStderr}`.match(/OK cli tests(?: \((\d+)\))?/);
+    const pass = `${testStdout}${testStderr}`.match(/^OK cli tests \((\d+)\)$/m);
+    if (!pass) fail('cannot parse the CLI test count', 1);
     testEvidence = {
         command: 'node scripts/verify.mjs',
         exit_code: verify.status,
-        passed: pass && pass[1] ? Number(pass[1]) : null,
+        passed: Number(pass[1]),
         failed: 0,
         skipped: null,
         ran_by: 'implementer',

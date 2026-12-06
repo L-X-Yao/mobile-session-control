@@ -591,6 +591,39 @@ test('review freeze rechecks packet files and verdict findings', () => {
     }
 });
 
+test('review freeze requires an anchored positive test summary', () => {
+    const { dir, files } = fixture();
+    try {
+        const packet = withGate(
+            packetFixture(dir),
+            files,
+            'NOT OK cli tests (1)\nOK all offline checks\n',
+        );
+        const packetFile = writeJson(files, 'packet.json', packet);
+        const verdictFile = writeJson(files, 'verdict.json', verdictFor(packet));
+        assert.equal(appendVerdict(dir, packetFile, verdictFile).status, 0);
+        const blocked = runFreeze(
+            dir, ['check-push'], pushLine('refs/heads/feature', packet.head_sha),
+        );
+        assert.equal(blocked.status, 2);
+        assert.match(blocked.stderr, /push blocked/);
+
+        const bare = {
+            ...packet,
+            test: { ...packet.test, passed: null },
+        };
+        bare.packet_hash = packetHash(bare);
+        const bareFile = writeJson(files, 'bare.json', bare);
+        const bareVerdict = writeJson(files, 'bare-verdict.json', verdictFor(bare));
+        const bareAppend = appendVerdict(dir, bareFile, bareVerdict);
+        assert.equal(bareAppend.status, 2);
+        assert.match(bareAppend.stderr, /test passed count/);
+    } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+        fs.rmSync(files, { recursive: true, force: true });
+    }
+});
+
 test('review freeze ignores environment-dependent scan counts', () => {
     const { dir, files } = fixture();
     try {

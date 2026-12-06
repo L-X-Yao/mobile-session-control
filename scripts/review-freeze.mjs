@@ -343,10 +343,9 @@ function testLogOk(row) {
     const hash = sha256(content);
     if (hash !== row.test_log_sha256 || hash !== row.gate?.sha) return false;
     const text = content.toString('utf8');
-    const pass = text.match(/OK cli tests(?: \((\d+)\))?/);
+    const pass = text.match(/^OK cli tests \((\d+)\)$/m);
     if (!pass) return false;
-    const count = pass[1] ? Number(pass[1]) : null;
-    if (count !== row.test_passed) return false;
+    if (Number(pass[1]) !== row.test_passed) return false;
     return text.includes('OK all offline checks');
 }
 
@@ -515,10 +514,9 @@ function gateOk(row) {
     }
     const verified = verifyLogFor(row.head_sha);
     if (verified.status !== 0) return false;
-    const pass = verified.log.match(/OK cli tests(?: \((\d+)\))?/);
+    const pass = verified.log.match(/^OK cli tests \((\d+)\)$/m);
     if (!pass) return false;
-    const passed = pass[1] ? Number(pass[1]) : null;
-    if (passed !== row.test_passed) return false;
+    if (Number(pass[1]) !== row.test_passed) return false;
     if (!verified.log.includes('OK all offline checks')) return false;
     return testLogOk(row);
 }

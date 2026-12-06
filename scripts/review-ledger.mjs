@@ -299,6 +299,9 @@ function validateGate(packet) {
     }
     const test = packet.test;
     if (!test || test.exit_code !== 0) fail('PASS requires green test evidence');
+    if (!Number.isInteger(test.passed) || test.passed < 0) {
+        fail('test passed count is invalid');
+    }
     if (!isFullHash(test.log_sha256)) fail('test log hash is invalid');
     if (test.log_sha256 !== gate.sha) fail('gate sha does not match the test log');
     checkTestLog(packet);
