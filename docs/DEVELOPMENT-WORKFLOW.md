@@ -1,9 +1,10 @@
 # Development workflow
 
 Status: process specification for this repository. It does not grant permission
-for real providers, phones, ADB, deployment, migration, global installation,
-commit, push or publication. Those remain user-approved actions under
-`CLAUDE.md`.
+for real providers, phones, ADB, flashing, parameter changes, flight,
+deployment, migration, global installation, release, tag or publication. Those
+remain user-approved actions under `CLAUDE.md`. Routine merge and push are
+allowed only after review PASS, a green local gate and a ledger entry.
 
 ## Roles
 
@@ -28,7 +29,7 @@ tools; do not infer it from a display name.
 | 3. Implement | One concern per batch; fake/loopback by default; regression tests with the change | Diff |
 | 4. Verify | `npm test`; `npm run precommit` requires the index to match the working tree, checks staged paths and blobs, then runs the suite | Test counts |
 | 5. Review | Independent review when triggered; pin the review packet | Review packet |
-| 6. Approve | Explicit user approval for commit, deployment or real action | User message |
+| 6. Approve | Routine merge/push after PASS + green gate + ledger entry; explicit user approval for release, tag, flash, params, flight, deployment or real action | Ledger entry, user message |
 | 7. Close out | Clean tree, remove temporary review worktrees, update `.local/CONTEXT-HANDOFF.md`, record HEAD | `git status`, `git worktree list` |
 
 Development `DEVELOPMENT_PASS` is not a real-phone, provider, product or
@@ -65,6 +66,12 @@ verbatim. A review is pinned to:
 The packet cannot know which observations are missing. The reviewer must state
 `NO_DATA` or `NO_GO` explicitly in the review reply.
 
+Add `--json` for the machine-readable `review-packet/2` object; `--out <path>`
+also writes it owner-only and refuses to overwrite an existing packet. The
+JSON packet pins full base/head tree SHAs, the worktree state, test evidence and
+a canonical `packet_hash`; text output remains the default.
+`--json --with-tests` records the test exit code, counts and log hash.
+
 If the implementer changes the patch after review, regenerate the packet and
 request a re-review. Reviewing an older `HEAD` does not cover newer changes.
 
@@ -83,6 +90,24 @@ are not evidence and must not accumulate.
   `main`; remove it with `git worktree remove`, then run `git worktree prune`.
 - The implementer checks `git worktree list` at close-out and removes any
   leftover review worktree that is clean and merged.
+
+## Review ledger
+
+Record a verdict with
+`npm run review:ledger -- append --packet <packet.json> --verdict <verdict.json>`.
+The default ledger is
+`$(git rev-parse --path-format=absolute --git-common-dir)/review-ledger.jsonl`.
+It is private machine state: owner-only (0600), append-only, never committed and
+never copied into public docs. The command recomputes `packet_hash`, rejects a
+PASS on a provisional packet, rejects a `fixed` finding without a resolvable
+`fail_first_commit`, and deduplicates an identical packet/model/session/verdict
+row. `query` filters with `--diff-sha`, `--model` or `--task-id`.
+
+The review reply carries the shared review block with the project additions
+`schema`, `packet_hash`, `diff_sha256`, `model`, `session`, `review_kind` and
+`verdict`. A block missing them is not ledger-ready. A finding uses
+`status: open|fixed|declined`; `fixed` also needs a resolvable
+`fail_first_commit`.
 
 ## Severity and resolution
 
@@ -131,6 +156,8 @@ packet. The reviewer confirms the fix and states whether any high/medium remain.
 |---|---|
 | `npm test` | Syntax, tracked-path policy, secret/path scan, CLI tests |
 | `npm run precommit` | Reject staged private/runtime files, require a clean working tree, then run `npm test` |
+| `npm run review:packet` | Produce the pinned review packet; `--json`/`--out` emit the machine-readable packet |
+| `npm run review:ledger` | Append or query the private review ledger |
 | `npm run scenario` | Offline fake-host end-to-end slice with a JSON report |
 | `npm run bench` | Offline latency/RSS benchmark against the fake host |
 | `npm run p0:gate` | Claude capability gate, offline test suite and the normal managed e2e |

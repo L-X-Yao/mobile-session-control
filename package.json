@@ -27,6 +27,7 @@
     "verify:evidence": "node scripts/check-evidence.mjs",
     "precommit": "node scripts/precommit.mjs",
     "review:packet": "node scripts/review-packet.mjs",
+    "review:ledger": "node scripts/review-ledger.mjs",
     "hooks:install": "node scripts/install-hooks.mjs",
     "test:cli": "node --test --test-concurrency=1 packages/cli/test/*.test.mjs",
     "test:coverage": "node --test --test-concurrency=1 --test-timeout=120000 --experimental-test-coverage --test-coverage-lines=85 packages/cli/test/*.test.mjs",

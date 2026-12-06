@@ -8,10 +8,14 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { blockedStagedFile, isSensitive } from '../../../scripts/workflow-rules.mjs';
+import { packetHash } from '../../../scripts/review-packet-lib.mjs';
 
 const BACKUP = fileURLToPath(new URL('../../../scripts/backup-state.mjs', import.meta.url));
 const RELEASE = fileURLToPath(new URL('../../../scripts/release-artifacts.mjs', import.meta.url));
 const REVIEW = fileURLToPath(new URL('../../../scripts/review-packet.mjs', import.meta.url));
+const REVIEW_LIB = fileURLToPath(
+    new URL('../../../scripts/review-packet-lib.mjs', import.meta.url),
+);
 const WORKFLOW_RULES = fileURLToPath(
     new URL('../../../scripts/workflow-rules.mjs', import.meta.url),
 );
@@ -68,9 +72,11 @@ test('workflow rules mark sensitive source and protocol paths', () => {
 
 test('review packet pins a committed branch to a clean base diff', () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'msc-review-'));
+    let outDir = null;
     try {
         fs.mkdirSync(path.join(dir, 'scripts'));
         fs.copyFileSync(REVIEW, path.join(dir, 'scripts', 'review-packet.mjs'));
+        fs.copyFileSync(REVIEW_LIB, path.join(dir, 'scripts', 'review-packet-lib.mjs'));
         fs.copyFileSync(
             WORKFLOW_RULES, path.join(dir, 'scripts', 'workflow-rules.mjs'),
         );
@@ -100,14 +106,97 @@ test('review packet pins a committed branch to a clean base diff', () => {
         assert.match(packet.stdout, /feature\.txt/);
         assert.match(packet.stdout, /worktree: clean/);
 
+        const jsonPacket = spawnSync(process.execPath, [
+            path.join(dir, 'scripts', 'review-packet.mjs'),
+            '--base', 'main', '--json', '--task-id', 'msc-test-json',
+        ], { cwd: dir, encoding: 'utf8' });
+        assert.equal(jsonPacket.status, 0, jsonPacket.stderr);
+        const pinned = JSON.parse(jsonPacket.stdout);
+        assert.equal(pinned.schema, 'review-packet/2');
+        assert.equal(pinned.project, 'msc');
+        assert.equal(pinned.task_id, 'msc-test-json');
+        assert.match(pinned.head_sha, /^[0-9a-f]{40}$/);
+        assert.match(pinned.head_tree, /^[0-9a-f]{40}$/);
+        assert.match(pinned.base_tree, /^[0-9a-f]{40}$/);
+        assert.match(pinned.diff_sha256, /^[0-9a-f]{64}$/);
+        assert.match(pinned.packet_hash, /^[0-9a-f]{64}$/);
+        assert.equal(pinned.worktree, 'clean');
+        assert.equal(pinned.worktree_hash, 'refs-frozen');
+        assert.deepEqual(pinned.changed_files, ['feature.txt']);
+        assert.equal(pinned.test.evidence_level, 'NO_DATA');
+        assert.equal(pinned.blind, false);
+        assert.equal(packetHash(pinned), pinned.packet_hash);
+
+        outDir = fs.mkdtempSync(path.join(os.tmpdir(), 'msc-packet-out-'));
+        const outFile = path.join(outDir, 'packet.json');
+        const written = spawnSync(process.execPath, [
+            path.join(dir, 'scripts', 'review-packet.mjs'),
+            '--base', 'main', '--json', '--out', outFile, '--task-id', 'msc-test-out',
+        ], { cwd: dir, encoding: 'utf8' });
+        assert.equal(written.status, 0, written.stderr);
+        assert.equal(written.stdout, '');
+        assert.match(written.stderr, /wrote .*packet_hash=/);
+        assert.equal(fs.statSync(outFile).mode & 0o777, 0o600);
+        const writtenPacket = JSON.parse(fs.readFileSync(outFile, 'utf8'));
+        assert.equal(packetHash(writtenPacket), writtenPacket.packet_hash);
+        const overwrite = spawnSync(process.execPath, [
+            path.join(dir, 'scripts', 'review-packet.mjs'),
+            '--base', 'main', '--json', '--out', outFile, '--task-id', 'msc-test-out-2',
+        ], { cwd: dir, encoding: 'utf8' });
+        assert.equal(overwrite.status, 2);
+        assert.match(overwrite.stderr, /refusing to overwrite/);
+
         fs.writeFileSync(path.join(dir, 'dirty.txt'), 'dirty\n');
         const dirty = spawnSync(process.execPath, [
             path.join(dir, 'scripts', 'review-packet.mjs'), '--base', 'main',
         ], { cwd: dir, encoding: 'utf8' });
         assert.equal(dirty.status, 2);
         assert.match(dirty.stderr, /clean worktree/);
+
+        fs.mkdirSync(path.join(dir, '.local'));
+        fs.writeFileSync(path.join(dir, '.local', 'private.json'), '{}\n');
+        git('add', '.local/private.json');
+        const privatePacket = spawnSync(process.execPath, [
+            path.join(dir, 'scripts', 'review-packet.mjs'), '--json',
+            '--task-id', 'msc-test-private',
+        ], { cwd: dir, encoding: 'utf8' });
+        assert.equal(privatePacket.status, 2);
+        assert.match(privatePacket.stderr, /private or runtime path/);
+        assert.doesNotMatch(privatePacket.stderr, /\.local/);
+
+        git('rm', '--cached', '.local/private.json');
+        fs.unlinkSync(path.join(dir, '.local', 'private.json'));
+        fs.writeFileSync(path.join(dir, '.local', 'foo'), 'x\n');
+        git('add', '.local/foo');
+        git('commit', '-m', 'private base');
+        git('mv', '.local/foo', 'bar');
+        const renamePacket = spawnSync(process.execPath, [
+            path.join(dir, 'scripts', 'review-packet.mjs'), '--json',
+            '--task-id', 'msc-test-rename',
+        ], { cwd: dir, encoding: 'utf8' });
+        assert.equal(renamePacket.status, 2);
+        assert.match(renamePacket.stderr, /private or runtime path/);
+        assert.doesNotMatch(renamePacket.stderr, /\.local/);
+
+        fs.writeFileSync(path.join(dir, '.local', 'brief.md'), 'brief\n');
+        const briefPacket = spawnSync(process.execPath, [
+            path.join(dir, 'scripts', 'review-packet.mjs'), '--json',
+            '--brief', '.local/brief.md', '--task-id', 'msc-test-brief',
+        ], { cwd: dir, encoding: 'utf8' });
+        assert.equal(briefPacket.status, 2);
+        assert.doesNotMatch(briefPacket.stderr, /\.local/);
+
+        fs.mkdirSync(path.join(dir, 'docs'), { recursive: true });
+        fs.symlinkSync('../.local/brief.md', path.join(dir, 'docs', 'brief.md'));
+        const symlinkBrief = spawnSync(process.execPath, [
+            path.join(dir, 'scripts', 'review-packet.mjs'), '--json',
+            '--brief', 'docs/brief.md', '--task-id', 'msc-test-brief-link',
+        ], { cwd: dir, encoding: 'utf8' });
+        assert.equal(symlinkBrief.status, 2);
+        assert.doesNotMatch(symlinkBrief.stderr, /\.local/);
     } finally {
         fs.rmSync(dir, { recursive: true, force: true });
+        if (outDir) fs.rmSync(outDir, { recursive: true, force: true });
     }
 });
 
