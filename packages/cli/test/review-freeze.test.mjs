@@ -754,6 +754,102 @@ test('a normal merge does not create a bypass record', () => {
     }
 });
 
+test('a conflicted merge resolved with --no-verify is recorded', () => {
+    const { dir, git } = fixture();
+    try {
+        const installed = spawnSync(process.execPath, [
+            path.join(dir, 'scripts', 'install-hooks.mjs'),
+        ], { cwd: dir, encoding: 'utf8' });
+        assert.equal(installed.status, 0, installed.stderr);
+        git('checkout', '-b', 'side', 'main');
+        fs.writeFileSync(path.join(dir, 'feature.txt'), 'side\n');
+        git('add', 'feature.txt');
+        git('commit', '-m', 'side');
+        git('checkout', 'feature');
+        const conflicted = spawnSync('git', ['merge', 'side'], {
+            cwd: dir, encoding: 'utf8',
+        });
+        assert.notEqual(conflicted.status, 0);
+        fs.writeFileSync(path.join(dir, 'feature.txt'), 'resolved\n');
+        git('add', 'feature.txt');
+        const resolved = spawnSync('git', ['commit', '--no-verify', '-m', 'resolve'], {
+            cwd: dir, encoding: 'utf8',
+        });
+        assert.equal(resolved.status, 0, resolved.stderr);
+        const check = spawnSync(process.execPath, [
+            path.join(dir, 'scripts', 'review-bypass.mjs'), 'check',
+        ], { cwd: dir, encoding: 'utf8' });
+        assert.equal(check.status, 1);
+        assert.match(check.stdout, /unrecorded --no-verify/);
+    } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test('a normal conflicted merge leaves no stale marker', () => {
+    const { dir, git } = fixture();
+    try {
+        const installed = spawnSync(process.execPath, [
+            path.join(dir, 'scripts', 'install-hooks.mjs'),
+        ], { cwd: dir, encoding: 'utf8' });
+        assert.equal(installed.status, 0, installed.stderr);
+        git('checkout', '-b', 'side', 'main');
+        fs.writeFileSync(path.join(dir, 'feature.txt'), 'side\n');
+        git('add', 'feature.txt');
+        git('commit', '-m', 'side');
+        git('checkout', 'feature');
+        spawnSync('git', ['merge', 'side'], { cwd: dir, encoding: 'utf8' });
+        fs.writeFileSync(path.join(dir, 'feature.txt'), 'resolved\n');
+        git('add', 'feature.txt');
+        git('commit', '-m', 'resolve');
+        const clean = spawnSync(process.execPath, [
+            path.join(dir, 'scripts', 'review-bypass.mjs'), 'check',
+        ], { cwd: dir, encoding: 'utf8' });
+        assert.equal(clean.status, 0, `${clean.stderr}${clean.stdout}`);
+
+        fs.writeFileSync(path.join(dir, 'next.txt'), 'next\n');
+        git('add', 'next.txt');
+        const bypass = spawnSync('git', ['commit', '--no-verify', '-m', 'bypass'], {
+            cwd: dir, encoding: 'utf8',
+        });
+        assert.equal(bypass.status, 0, bypass.stderr);
+        const check = spawnSync(process.execPath, [
+            path.join(dir, 'scripts', 'review-bypass.mjs'), 'check',
+        ], { cwd: dir, encoding: 'utf8' });
+        assert.equal(check.status, 1);
+        assert.match(check.stdout, /unrecorded --no-verify/);
+    } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test('fast-forward and squash merges do not create bypass records', () => {
+    for (const mode of ['--ff-only', '--squash']) {
+        const { dir, git } = fixture();
+        try {
+            const installed = spawnSync(process.execPath, [
+                path.join(dir, 'scripts', 'install-hooks.mjs'),
+            ], { cwd: dir, encoding: 'utf8' });
+            assert.equal(installed.status, 0, installed.stderr);
+            git('checkout', '-b', 'side');
+            fs.writeFileSync(path.join(dir, 'side.txt'), 'side\n');
+            git('add', 'side.txt');
+            git('commit', '-m', 'side');
+            git('checkout', 'feature');
+            const merge = spawnSync('git', ['merge', mode, 'side'], {
+                cwd: dir, encoding: 'utf8',
+            });
+            assert.equal(merge.status, 0, merge.stderr);
+            const check = spawnSync(process.execPath, [
+                path.join(dir, 'scripts', 'review-bypass.mjs'), 'check',
+            ], { cwd: dir, encoding: 'utf8' });
+            assert.equal(check.status, 0, `${mode}: ${check.stderr}${check.stdout}`);
+        } finally {
+            fs.rmSync(dir, { recursive: true, force: true });
+        }
+    }
+});
+
 test('post-merge records a --no-verify merge bypass', () => {
     const { dir, files, git } = fixture();
     try {

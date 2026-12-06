@@ -167,9 +167,10 @@ review acknowledges each with `npm run review:bypass -- ack --id <id>
 --review-task <task> --packet-hash <sha256>`, which must match a PASS ledger row
 whose head covers the bypass commit. The `commit-msg` hook writes a marker; the
 `post-commit` and `post-merge` hooks auto-record a missing marker as an
-unrecorded bypass, including `--no-verify` merges. A bypassed push has no
-post-push hook and must be recorded manually. `approved-by` is an operator
-declaration, not authenticated authorization.
+unrecorded bypass, including `--no-verify` merges and conflict-resolved merge
+commits; fast-forward and squash merges are not commits and are not recorded as
+bypasses. A bypassed push has no post-push hook and must be recorded manually.
+`approved-by` is an operator declaration, not authenticated authorization.
 
 ## Severity and resolution
 
