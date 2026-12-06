@@ -520,6 +520,7 @@ function makeEntry(packet, verdict, storedHash, paths) {
         gate_sha: packet.gate ? sha256(canonical(packet.gate)) : null,
         gate_result: packet.gate?.result ?? null,
         test_exit_code: packet.test?.exit_code ?? null,
+        test_passed: packet.test?.passed ?? null,
         test_log_sha256: packet.test?.log_sha256 ?? null,
         test_log_path: packet.test?.log_path ?? null,
         freeze_mode: packet.freeze_mode ?? null,

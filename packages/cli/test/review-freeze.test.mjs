@@ -22,6 +22,8 @@ const INSTALL_HOOKS = fileURLToPath(
 );
 const VERIFY_LOG = 'OK syntax (1 files)\nOK tracked paths (1 files)\n'
     + 'OK secret/path scan (1 files)\nOK cli tests (1)\nOK all offline checks\n';
+const VERIFY_LOG_SCAN2 = 'OK syntax (2 files)\nOK tracked paths (1 files)\n'
+    + 'OK secret/path scan (2 files)\nOK cli tests (1)\nOK all offline checks\n';
 
 function fixture() {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'msc-review-freeze-'));
@@ -83,9 +85,9 @@ function packetFixture(dir, taskId = 'msc-test-freeze') {
     return JSON.parse(result.stdout);
 }
 
-function withGate(packet, files) {
+function withGate(packet, files, logText = VERIFY_LOG) {
     const logPath = path.join(files, `gate-${packet.task_id}.log`);
-    fs.writeFileSync(logPath, VERIFY_LOG, { mode: 0o600 });
+    fs.writeFileSync(logPath, logText, { mode: 0o600 });
     fs.chmodSync(logPath, 0o600);
     const log = sha256(fs.readFileSync(logPath));
     const gated = {
@@ -583,6 +585,23 @@ test('review freeze rechecks packet files and verdict findings', () => {
         );
         assert.equal(blocked.status, 2);
         assert.match(blocked.stderr, /push blocked/);
+    } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+        fs.rmSync(files, { recursive: true, force: true });
+    }
+});
+
+test('review freeze ignores environment-dependent scan counts', () => {
+    const { dir, files } = fixture();
+    try {
+        const packet = withGate(packetFixture(dir), files, VERIFY_LOG_SCAN2);
+        const packetFile = writeJson(files, 'packet.json', packet);
+        const verdictFile = writeJson(files, 'verdict.json', verdictFor(packet));
+        assert.equal(appendVerdict(dir, packetFile, verdictFile).status, 0);
+        const allowed = runFreeze(
+            dir, ['check-push'], pushLine('refs/heads/feature', packet.head_sha),
+        );
+        assert.equal(allowed.status, 0, allowed.stderr);
     } finally {
         fs.rmSync(dir, { recursive: true, force: true });
         fs.rmSync(files, { recursive: true, force: true });

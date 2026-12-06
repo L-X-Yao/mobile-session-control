@@ -341,7 +341,13 @@ function testLogOk(row) {
         return false;
     }
     const hash = sha256(content);
-    return hash === row.test_log_sha256 && hash === row.gate?.sha;
+    if (hash !== row.test_log_sha256 || hash !== row.gate?.sha) return false;
+    const text = content.toString('utf8');
+    const pass = text.match(/OK cli tests(?: \((\d+)\))?/);
+    if (!pass) return false;
+    const count = pass[1] ? Number(pass[1]) : null;
+    if (count !== row.test_passed) return false;
+    return text.includes('OK all offline checks');
 }
 
 const verifyCache = new Map();
@@ -417,6 +423,7 @@ function gateOk(row) {
     if (![row.merge_base, row.head_sha, row.head_tree].every(isFullSha)) return false;
     if (row.open_high !== 0 || row.open_medium !== 0) return false;
     if (row.test_exit_code !== 0) return false;
+    if (!Number.isInteger(row.test_passed) || row.test_passed < 0) return false;
     const gate = row.gate;
     if (!gate || typeof gate !== 'object' || Array.isArray(gate)) return false;
     if (gate.result !== 'PASS' || !isFullHash(gate.sha)) return false;
@@ -508,8 +515,11 @@ function gateOk(row) {
     }
     const verified = verifyLogFor(row.head_sha);
     if (verified.status !== 0) return false;
-    const actualLogHash = sha256(verified.log);
-    if (actualLogHash !== row.test_log_sha256 || actualLogHash !== gate.sha) return false;
+    const pass = verified.log.match(/OK cli tests(?: \((\d+)\))?/);
+    if (!pass) return false;
+    const passed = pass[1] ? Number(pass[1]) : null;
+    if (passed !== row.test_passed) return false;
+    if (!verified.log.includes('OK all offline checks')) return false;
     return testLogOk(row);
 }
 
