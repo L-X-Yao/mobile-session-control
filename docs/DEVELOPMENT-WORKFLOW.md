@@ -76,8 +76,9 @@ hash, and writes the raw test log to `<path>.test.log` (0600), referenced by
 files and test log for private keys, AWS/GitHub tokens, JWT, Bearer values, key
 assignments, 32–64 hex credentials and 48-hex tokens, including UTF-16LE/BE
 binary content; a hit rejects the packet without echoing the matched value.
-Encoded or obfuscated payloads outside these patterns remain an explicit
-boundary.
+Bare 32-hex values without a credential key context and context-free base64
+are not covered; encoded or obfuscated payloads outside these patterns remain
+an explicit boundary.
 
 If the implementer changes the patch after review, regenerate the packet and
 request a re-review. Reviewing an older `HEAD` does not cover newer changes.

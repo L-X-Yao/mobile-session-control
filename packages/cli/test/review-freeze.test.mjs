@@ -729,6 +729,31 @@ test('install hooks adds freeze checks to pre-commit and pre-push', () => {
     }
 });
 
+test('a normal merge does not create a bypass record', () => {
+    const { dir, git } = fixture();
+    try {
+        const installed = spawnSync(process.execPath, [
+            path.join(dir, 'scripts', 'install-hooks.mjs'),
+        ], { cwd: dir, encoding: 'utf8' });
+        assert.equal(installed.status, 0, installed.stderr);
+        git('checkout', '-b', 'side');
+        fs.writeFileSync(path.join(dir, 'side.txt'), 'side\n');
+        git('add', 'side.txt');
+        git('commit', '-m', 'side');
+        git('checkout', 'feature');
+        const merge = spawnSync('git', ['merge', '--no-ff', 'side', '-m', 'merge'], {
+            cwd: dir, encoding: 'utf8',
+        });
+        assert.equal(merge.status, 0, merge.stderr);
+        const check = spawnSync(process.execPath, [
+            path.join(dir, 'scripts', 'review-bypass.mjs'), 'check',
+        ], { cwd: dir, encoding: 'utf8' });
+        assert.equal(check.status, 0, `${check.stderr}${check.stdout}`);
+    } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+});
+
 test('post-merge records a --no-verify merge bypass', () => {
     const { dir, files, git } = fixture();
     try {
@@ -777,6 +802,65 @@ test('a stale marker after commit-msg failure does not hide a bypass', () => {
         assert.notEqual(failed.status, 0);
         fs.writeFileSync(commitMsg, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
         fs.chmodSync(commitMsg, 0o755);
+        const bypass = spawnSync('git', ['commit', '--no-verify', '-m', 'bypass'], {
+            cwd: dir, encoding: 'utf8',
+        });
+        assert.equal(bypass.status, 0, bypass.stderr);
+        const check = spawnSync(process.execPath, [
+            path.join(dir, 'scripts', 'review-bypass.mjs'), 'check',
+        ], { cwd: dir, encoding: 'utf8' });
+        assert.equal(check.status, 1);
+        assert.match(check.stdout, /unrecorded --no-verify/);
+    } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test('root and cancelled commits do not hide a later bypass', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'msc-review-root-'));
+    try {
+        fs.mkdirSync(path.join(dir, 'scripts'));
+        for (const [source, name] of [
+            [REVIEW, 'review-packet.mjs'],
+            [REVIEW_LIB, 'review-packet-lib.mjs'],
+            [WORKFLOW_RULES, 'workflow-rules.mjs'],
+            [SCAN, 'review-content-scan.mjs'],
+            [BYPASS, 'review-bypass.mjs'],
+            [LEDGER, 'review-ledger.mjs'],
+            [FREEZE, 'review-freeze.mjs'],
+            [INSTALL_HOOKS, 'install-hooks.mjs'],
+        ]) {
+            fs.copyFileSync(source, path.join(dir, 'scripts', name));
+        }
+        fs.writeFileSync(
+            path.join(dir, 'scripts', 'precommit.mjs'), 'process.exit(0);\n',
+        );
+        const git = (...args) => {
+            const result = spawnSync('git', args, { cwd: dir, encoding: 'utf8' });
+            assert.equal(result.status, 0, result.stderr);
+            return result.stdout.trim();
+        };
+        git('init', '-b', 'main');
+        git('config', 'user.email', 'test@example.invalid');
+        git('config', 'user.name', 'Test');
+        fs.writeFileSync(path.join(dir, 'base.txt'), 'base\n');
+        git('add', 'base.txt');
+        const installed = spawnSync(process.execPath, [
+            path.join(dir, 'scripts', 'install-hooks.mjs'),
+        ], { cwd: dir, encoding: 'utf8' });
+        assert.equal(installed.status, 0, installed.stderr);
+        git('commit', '-m', 'root');
+        const clean = spawnSync(process.execPath, [
+            path.join(dir, 'scripts', 'review-bypass.mjs'), 'check',
+        ], { cwd: dir, encoding: 'utf8' });
+        assert.equal(clean.status, 0, `${clean.stderr}${clean.stdout}`);
+
+        fs.writeFileSync(path.join(dir, 'next.txt'), 'next\n');
+        git('add', 'next.txt');
+        const cancelled = spawnSync('git', ['commit'], {
+            cwd: dir, encoding: 'utf8', env: { ...process.env, GIT_EDITOR: 'false' },
+        });
+        assert.notEqual(cancelled.status, 0);
         const bypass = spawnSync('git', ['commit', '--no-verify', '-m', 'bypass'], {
             cwd: dir, encoding: 'utf8',
         });
