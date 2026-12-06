@@ -99,9 +99,10 @@ The default ledger is
 `$(git rev-parse --path-format=absolute --git-common-dir)/review-ledger.jsonl`.
 It is private machine state: owner-only (0600), append-only, never committed and
 never copied into public docs. The command recomputes `packet_hash`, rejects a
-PASS on a provisional packet, rejects a `fixed` finding without a resolvable
-`fail_first_commit`, and deduplicates an identical packet/model/session/verdict
-row. `query` filters with `--diff-sha`, `--model` or `--task-id`.
+PASS on a provisional packet, rejects an invalid packet gate on PASS, rejects a
+`fixed` finding without a resolvable `fail_first_commit`, and deduplicates an
+identical packet/model/session/verdict row. `query` filters with `--diff-sha`,
+`--model` or `--task-id`.
 
 The review reply carries the shared review block with the project additions
 `schema`, `packet_hash`, `diff_sha256`, `model`, `session`, `review_kind` and
@@ -116,14 +117,15 @@ candidate in a 0600 record under the git common directory. `close` releases it;
 `close --supersede` replaces it; `status` prints it. A no-base packet cannot be
 frozen.
 
-`npm run hooks:install` installs two local process hooks:
+`npm run hooks:install` installs local process hooks:
 
-- `pre-commit` rejects a new commit while the current candidate branch is frozen;
-  close or supersede the freeze first.
-- `pre-push` requires a ledger PASS that matches the pushed tip, with a green
-  packet `gate`, no open high/medium finding, and a recomputed
-  `merge_base..tip` diff equal to the reviewed `diff_sha256`. Tag pushes are
-  rejected because release/tag approval is separate.
+- `pre-commit` and `pre-merge-commit` reject a new commit or merge commit while
+  the current candidate branch is frozen; close or supersede the freeze first.
+- `pre-push` requires the latest ledger verdict for each reviewer to be PASS,
+  with a green packet gate (non-empty steps, bound log hash and unexpired), no
+  open high/medium finding, and the pushed tip to be either the reviewed head or
+  a merge of exactly the reviewed head and base. It also rejects non-fast-forward
+  pushes, branch/tag deletion and tag pushes; those need explicit user approval.
 
 Hooks are local process controls. `--no-verify` bypasses them and is not user
 approval.

@@ -35,6 +35,9 @@ const hooks = {
         + `# ${MARKER}\n`
         + 'node "$(git rev-parse --show-toplevel)/scripts/review-freeze.mjs" check-commit || exit $?\n'
         + 'exec node "$(git rev-parse --show-toplevel)/scripts/precommit.mjs"\n',
+    'pre-merge-commit': '#!/bin/sh\n'
+        + `# ${MARKER}\n`
+        + 'exec node "$(git rev-parse --show-toplevel)/scripts/review-freeze.mjs" check-commit\n',
     'pre-push': '#!/bin/sh\n'
         + `# ${MARKER}\n`
         + 'exec node "$(git rev-parse --show-toplevel)/scripts/review-freeze.mjs" check-push\n',

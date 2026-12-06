@@ -7,6 +7,7 @@ import { spawnSync } from 'node:child_process';
 import { parseArgs } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import { canonical, loadJson, packetHash, sha256 } from './review-packet-lib.mjs';
+import { blockedStagedFile, isSensitive } from './workflow-rules.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const FREEZE_SCHEMA = 'review-freeze/1';
@@ -140,11 +141,16 @@ function readLedgerRows() {
         fail('cannot read review ledger');
     }
     return text.split('\n').filter(Boolean).map((line, index) => {
+        let row;
         try {
-            return JSON.parse(line);
+            row = JSON.parse(line);
         } catch {
             fail(`invalid ledger line ${index + 1}`);
         }
+        if (!row || typeof row !== 'object' || Array.isArray(row)) {
+            fail(`invalid ledger line ${index + 1}`);
+        }
+        return row;
     });
 }
 
@@ -156,6 +162,15 @@ function requireObject(sha, type, label) {
 
 function isAncestor(ancestor, descendant) {
     return git(['merge-base', '--is-ancestor', ancestor, descendant]).status === 0;
+}
+
+function changedFilesFromGit(packet) {
+    const names = git([
+        'diff', '--name-only', '--no-renames', '-z',
+        packet.merge_base, packet.head_sha,
+    ]);
+    if (names.status !== 0) fail('packet changed files could not be recomputed');
+    return names.stdout.split('\0').filter(Boolean).sort();
 }
 
 function readPacket(file) {
@@ -193,11 +208,34 @@ function readPacket(file) {
     if (!isFullHash(packet.diff_sha256) || sha256(diff.stdout) !== packet.diff_sha256) {
         fail('packet diff_sha256 does not match the git diff');
     }
+    const expectedFiles = changedFilesFromGit(packet);
+    if (!Array.isArray(packet.changed_files)) fail('packet changed_files must be an array');
+    if (JSON.stringify([...packet.changed_files].sort()) !== JSON.stringify(expectedFiles)) {
+        fail('packet changed_files does not match git');
+    }
+    if (!Array.isArray(packet.sensitive_paths)) fail('packet sensitive_paths must be an array');
+    const expectedSensitive = expectedFiles.filter(isSensitive).sort();
+    if (JSON.stringify([...packet.sensitive_paths].sort())
+        !== JSON.stringify(expectedSensitive)) {
+        fail('packet sensitive_paths does not match the path rule');
+    }
+    if (expectedFiles.some((file) => blockedStagedFile(file))) {
+        fail('packet contains a private or runtime path');
+    }
     return packet;
 }
 
 function openFreeze(file, supersede) {
     const packet = readPacket(file);
+    const currentHead = gitText(['rev-parse', 'HEAD'], 'HEAD');
+    if (currentHead !== packet.head_sha) {
+        fail('packet head_sha is not the current HEAD');
+    }
+    const branchResult = git(['symbolic-ref', '--short', 'HEAD']);
+    const currentBranch = branchResult.status === 0 ? branchResult.stdout.trim() : 'HEAD';
+    if (currentBranch !== packet.branch) {
+        fail('packet branch is not the current branch');
+    }
     const existing = readFreeze();
     if (existing?.active) {
         if (existing.packet_hash === packet.packet_hash) {
@@ -262,25 +300,76 @@ function checkCommit() {
 }
 
 function gateOk(row) {
-    if (row.verdict !== 'PASS' || row.project !== 'msc') return false;
+    if (!row || typeof row !== 'object' || Array.isArray(row)) return false;
+    if (row.project !== 'msc' || row.verdict !== 'PASS') return false;
+    if (typeof row.task_id !== 'string' || !row.task_id) return false;
+    if (typeof row.model !== 'string' || !row.model) return false;
+    if (typeof row.session !== 'string' || !row.session) return false;
+    if (![row.packet_hash, row.verdict_hash, row.diff_sha256,
+        row.gate_sha, row.test_log_sha256].every(isFullHash)) return false;
+    if (![row.merge_base, row.head_sha, row.head_tree].every(isFullSha)) return false;
     if (row.open_high !== 0 || row.open_medium !== 0) return false;
-    if (!row.gate || row.gate.result !== 'PASS') return false;
-    if (!Array.isArray(row.gate.steps)) return false;
-    if (row.gate.steps.some((step) => step.exit_code !== 0)) return false;
-    if (row.gate_sha !== sha256(canonical(row.gate))) return false;
-    return isFullSha(row.merge_base)
-        && isFullSha(row.head_sha)
-        && isFullHash(row.diff_sha256);
+    if (row.test_exit_code !== 0) return false;
+    const gate = row.gate;
+    if (!gate || typeof gate !== 'object' || Array.isArray(gate)) return false;
+    if (gate.result !== 'PASS' || !isFullHash(gate.sha)) return false;
+    if (!Array.isArray(gate.steps) || gate.steps.length === 0) return false;
+    let bound = false;
+    for (const step of gate.steps) {
+        if (!step || typeof step !== 'object' || Array.isArray(step)) return false;
+        if (typeof step.name !== 'string' || !step.name) return false;
+        if (step.exit_code !== 0 || !isFullHash(step.log_sha256)) return false;
+        if (step.log_sha256 === gate.sha) bound = true;
+    }
+    if (!bound) return false;
+    if (gate.expires_at !== null) {
+        const expiry = Date.parse(gate.expires_at);
+        if (!Number.isFinite(expiry) || expiry <= Date.now()) return false;
+    }
+    if (row.gate_sha !== sha256(canonical(gate))) return false;
+    if (row.test_log_sha256 !== gate.sha) return false;
+    return true;
+}
+
+function latestRows(rows) {
+    const latest = new Map();
+    for (const row of rows) {
+        if (!row || typeof row !== 'object') continue;
+        const key = `${row.packet_hash}\0${row.session}\0${row.model}`;
+        latest.set(key, row);
+    }
+    return [...latest.values()];
+}
+
+function treeOf(sha) {
+    const result = git(['rev-parse', `${sha}^{tree}`]);
+    return result.status === 0 ? result.stdout.trim() : null;
+}
+
+function tipMatches(row, tip) {
+    if (treeOf(tip) !== row.head_tree) return false;
+    if (tip === row.head_sha) return true;
+    const parents = git(['rev-list', '--parents', '-n', '1', tip]);
+    if (parents.status !== 0) return false;
+    const parts = parents.stdout.trim().split(/\s+/);
+    // The only accepted merge is the reviewed head plus the reviewed base.
+    if (parts.length !== 3) return false;
+    const expected = [row.merge_base, row.head_sha].sort();
+    const actual = [parts[1], parts[2]].sort();
+    return JSON.stringify(actual) === JSON.stringify(expected);
 }
 
 function pushAllowed(tip) {
-    const rows = readLedgerRows();
+    const rows = latestRows(readLedgerRows());
+    const packets = new Map();
     for (const row of rows) {
-        if (!gateOk(row)) continue;
-        if (!isAncestor(row.head_sha, tip)) continue;
-        const diff = git(['diff', '--binary', '--full-index', row.merge_base, tip]);
-        if (diff.status !== 0) continue;
-        if (sha256(diff.stdout) === row.diff_sha256) return true;
+        if (!row.packet_hash) continue;
+        if (!packets.has(row.packet_hash)) packets.set(row.packet_hash, []);
+        packets.get(row.packet_hash).push(row);
+    }
+    for (const packetRows of packets.values()) {
+        if (packetRows.some((row) => !gateOk(row))) continue;
+        if (packetRows.some((row) => tipMatches(row, tip))) return true;
     }
     return false;
 }
@@ -298,12 +387,18 @@ function checkPush() {
         if (parts.length < 4) fail('malformed pre-push input');
         const localSha = parts[1];
         const remoteRef = parts[2];
-        if (/^0+$/.test(localSha)) continue;
+        const remoteSha = parts[3];
         if (remoteRef.startsWith('refs/tags/')) {
             fail('tag push requires explicit release approval; the review hook does not authorize tags');
         }
+        if (/^0+$/.test(localSha)) {
+            fail('branch or tag deletion requires explicit user approval');
+        }
+        if (!/^0+$/.test(remoteSha) && !isAncestor(remoteSha, localSha)) {
+            fail('non-fast-forward push requires explicit user approval');
+        }
         if (!pushAllowed(localSha)) {
-            fail(`push blocked: no PASS+gate ledger row matches ${remoteRef}`);
+            fail(`push blocked: no current PASS+gate ledger row matches ${remoteRef}`);
         }
     }
 }

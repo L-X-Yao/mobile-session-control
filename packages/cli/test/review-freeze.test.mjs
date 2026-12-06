@@ -34,6 +34,10 @@ function fixture() {
     ]) {
         fs.copyFileSync(source, path.join(dir, 'scripts', name));
     }
+    fs.writeFileSync(
+        path.join(dir, 'scripts', 'precommit.mjs'),
+        'process.exit(0);\n',
+    );
     const git = (...args) => {
         const result = spawnSync('git', args, { cwd: dir, encoding: 'utf8' });
         assert.equal(result.status, 0, result.stderr);
@@ -74,16 +78,27 @@ function packetFixture(dir, taskId = 'msc-test-freeze') {
 }
 
 function withGate(packet) {
+    const log = 'a'.repeat(64);
     const gated = {
         ...packet,
+        test: {
+            command: 'node scripts/verify.mjs',
+            exit_code: 0,
+            passed: 1,
+            failed: 0,
+            skipped: null,
+            ran_by: 'implementer',
+            evidence_level: 'offline',
+            log_sha256: log,
+        },
         gate: {
             name: 'offline-tests',
-            sha: 'a'.repeat(64),
+            sha: log,
             epoch: '2026-12-06T00:00:00Z',
             steps: [{
                 name: 'node scripts/verify.mjs',
                 exit_code: 0,
-                log_sha256: 'a'.repeat(64),
+                log_sha256: log,
             }],
             result: 'PASS',
             expires_at: null,
@@ -94,7 +109,7 @@ function withGate(packet) {
     return gated;
 }
 
-function verdictFor(packet) {
+function verdictFor(packet, overrides = {}) {
     return {
         schema: 'review-verdict/2',
         task_id: packet.task_id,
@@ -108,6 +123,7 @@ function verdictFor(packet) {
         false_positives: 0,
         rework: false,
         signed_at: '2026-12-06T00:00:00Z',
+        ...overrides,
     };
 }
 
@@ -154,6 +170,24 @@ test('review freeze opens, blocks commits, and supersedes', () => {
         const allowed = runFreeze(dir, ['check-commit']);
         assert.equal(allowed.status, 0, allowed.stderr);
 
+        const fakeFiles = {
+            ...packet,
+            changed_files: [],
+            sensitive_paths: [],
+        };
+        fakeFiles.packet_hash = packetHash(fakeFiles);
+        const fakeFilesPath = writeJson(files, 'fake-files.json', fakeFiles);
+        const fakeFilesOpen = runFreeze(dir, ['open', '--packet', fakeFilesPath]);
+        assert.equal(fakeFilesOpen.status, 2);
+        assert.match(fakeFilesOpen.stderr, /changed_files does not match/);
+
+        const fakeBranch = { ...packet, branch: 'other-branch' };
+        fakeBranch.packet_hash = packetHash(fakeBranch);
+        const fakeBranchPath = writeJson(files, 'fake-branch.json', fakeBranch);
+        const fakeBranchOpen = runFreeze(dir, ['open', '--packet', fakeBranchPath]);
+        assert.equal(fakeBranchOpen.status, 2);
+        assert.match(fakeBranchOpen.stderr, /branch is not the current branch/);
+
         const reopened = runFreeze(dir, ['open', '--packet', packetFile]);
         assert.equal(reopened.status, 0, reopened.stderr);
         const same = runFreeze(dir, ['open', '--packet', packetFile]);
@@ -174,7 +208,7 @@ test('review freeze opens, blocks commits, and supersedes', () => {
     }
 });
 
-test('review freeze push gate requires PASS, gate and exact diff', () => {
+test('review freeze push gate requires PASS, gate, fast-forward and exact tip', () => {
     const { dir, files, git } = fixture();
     try {
         const packet = withGate(packetFixture(dir));
@@ -188,11 +222,34 @@ test('review freeze push gate requires PASS, gate and exact diff', () => {
         );
         assert.equal(allowed.status, 0, allowed.stderr);
 
+        const merge = git(
+            'commit-tree', packet.head_tree,
+            '-p', packet.merge_base, '-p', packet.head_sha, '-m', 'merge',
+        );
+        const mergeAllowed = runFreeze(
+            dir, ['check-push'], pushLine('refs/heads/feature', merge),
+        );
+        assert.equal(mergeAllowed.status, 0, mergeAllowed.stderr);
+
         const tag = runFreeze(
             dir, ['check-push'], pushLine('refs/tags/v1', packet.head_sha),
         );
         assert.equal(tag.status, 2);
         assert.match(tag.stderr, /tag push/);
+
+        const tagDelete = runFreeze(
+            dir, ['check-push'],
+            `(delete) ${'0'.repeat(40)} refs/tags/v1 ${'0'.repeat(40)}\n`,
+        );
+        assert.equal(tagDelete.status, 2);
+        assert.match(tagDelete.stderr, /tag push/);
+
+        const branchDelete = runFreeze(
+            dir, ['check-push'],
+            `(delete) ${'0'.repeat(40)} refs/heads/old ${packet.head_sha}\n`,
+        );
+        assert.equal(branchDelete.status, 2);
+        assert.match(branchDelete.stderr, /deletion/);
 
         fs.writeFileSync(path.join(dir, 'extra.txt'), 'extra\n');
         git('add', 'extra.txt');
@@ -204,13 +261,68 @@ test('review freeze push gate requires PASS, gate and exact diff', () => {
         assert.equal(blocked.status, 2);
         assert.match(blocked.stderr, /push blocked/);
 
-        const deleteRef = runFreeze(
-            dir, ['check-push'], `(delete) ${'0'.repeat(40)} refs/heads/old ${extra}\n`,
+        const force = runFreeze(
+            dir, ['check-push'],
+            `refs/heads/feature ${packet.head_sha} refs/heads/feature ${extra}\n`,
         );
-        assert.equal(deleteRef.status, 0, deleteRef.stderr);
+        assert.equal(force.status, 2);
+        assert.match(force.stderr, /non-fast-forward/);
     } finally {
         fs.rmSync(dir, { recursive: true, force: true });
         fs.rmSync(files, { recursive: true, force: true });
+    }
+});
+
+test('review freeze rejects hidden history and unreviewed merge parents', () => {
+    const hidden = fixture();
+    try {
+        const packet = withGate(packetFixture(hidden.dir));
+        const packetFile = writeJson(hidden.files, 'packet.json', packet);
+        const verdictFile = writeJson(hidden.files, 'verdict.json', verdictFor(packet));
+        assert.equal(appendVerdict(hidden.dir, packetFile, verdictFile).status, 0);
+
+        fs.writeFileSync(path.join(hidden.dir, 'secret.txt'), 'secret\n');
+        hidden.git('add', 'secret.txt');
+        hidden.git('commit', '-m', 'add secret');
+        fs.rmSync(path.join(hidden.dir, 'secret.txt'));
+        hidden.git('add', '-A');
+        hidden.git('commit', '-m', 'remove secret');
+        const netZero = hidden.git('rev-parse', 'HEAD');
+        assert.equal(
+            hidden.git('rev-parse', `${netZero}^{tree}`),
+            packet.head_tree,
+        );
+        const blocked = runFreeze(
+            hidden.dir, ['check-push'], pushLine('refs/heads/feature', netZero),
+        );
+        assert.equal(blocked.status, 2);
+        assert.match(blocked.stderr, /push blocked/);
+    } finally {
+        fs.rmSync(hidden.dir, { recursive: true, force: true });
+        fs.rmSync(hidden.files, { recursive: true, force: true });
+    }
+
+    const ours = fixture();
+    try {
+        const packet = withGate(packetFixture(ours.dir));
+        const packetFile = writeJson(ours.files, 'packet.json', packet);
+        const verdictFile = writeJson(ours.files, 'verdict.json', verdictFor(packet));
+        assert.equal(appendVerdict(ours.dir, packetFile, verdictFile).status, 0);
+        ours.git('checkout', '-b', 'side');
+        fs.writeFileSync(path.join(ours.dir, 'side.txt'), 'side\n');
+        ours.git('add', 'side.txt');
+        ours.git('commit', '-m', 'side');
+        ours.git('checkout', 'feature');
+        ours.git('merge', '-s', 'ours', 'side', '-m', 'ours merge');
+        const merge = ours.git('rev-parse', 'HEAD');
+        const blocked = runFreeze(
+            ours.dir, ['check-push'], pushLine('refs/heads/feature', merge),
+        );
+        assert.equal(blocked.status, 2);
+        assert.match(blocked.stderr, /push blocked/);
+    } finally {
+        fs.rmSync(ours.dir, { recursive: true, force: true });
+        fs.rmSync(ours.files, { recursive: true, force: true });
     }
 });
 
@@ -233,8 +345,104 @@ test('review freeze rejects a PASS row without a green gate', () => {
     }
 });
 
+test('review freeze uses the latest verdict for each reviewer', () => {
+    const { dir, files } = fixture();
+    try {
+        const packet = withGate(packetFixture(dir));
+        const packetFile = writeJson(files, 'packet.json', packet);
+        const passFile = writeJson(files, 'pass.json', verdictFor(packet));
+        assert.equal(appendVerdict(dir, packetFile, passFile).status, 0);
+        const noGoFile = writeJson(files, 'no-go.json', verdictFor(packet, {
+            verdict: 'NO_GO',
+            findings: [{
+                id: 'H1',
+                severity: 'high',
+                file: 'feature.txt:1',
+                evidence: 'later review',
+                status: 'open',
+                fixed: '',
+                fail_first_commit: '',
+            }],
+        }));
+        assert.equal(appendVerdict(dir, packetFile, noGoFile).status, 0);
+        const blocked = runFreeze(
+            dir, ['check-push'], pushLine('refs/heads/feature', packet.head_sha),
+        );
+        assert.equal(blocked.status, 2);
+        assert.match(blocked.stderr, /push blocked/);
+    } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+        fs.rmSync(files, { recursive: true, force: true });
+    }
+});
+
+test('review freeze rejects forged or malformed ledger rows', () => {
+    const { dir, ledger } = fixture();
+    try {
+        const forged = {
+            project: 'msc',
+            verdict: 'PASS',
+            task_id: 'forged',
+            model: 'forged',
+            session: 'forged',
+            packet_hash: 'a'.repeat(64),
+            verdict_hash: 'a'.repeat(64),
+            diff_sha256: 'a'.repeat(64),
+            gate_sha: 'a'.repeat(64),
+            test_log_sha256: 'a'.repeat(64),
+            merge_base: 'a'.repeat(40),
+            head_sha: 'a'.repeat(40),
+            head_tree: 'a'.repeat(40),
+            open_high: 0,
+            open_medium: 0,
+            test_exit_code: 0,
+            gate: {
+                result: 'PASS',
+                sha: 'a'.repeat(64),
+                steps: [],
+                expires_at: '2000-01-01T00:00:00Z',
+            },
+        };
+        fs.writeFileSync(ledger, `${JSON.stringify(forged)}\n`, { mode: 0o600 });
+        const forgedResult = runFreeze(
+            dir, ['check-push'], pushLine('refs/heads/feature', 'b'.repeat(40)),
+        );
+        assert.equal(forgedResult.status, 2);
+        assert.match(forgedResult.stderr, /push blocked/);
+
+        fs.writeFileSync(ledger, 'null\n', { mode: 0o600 });
+        const nullResult = runFreeze(
+            dir, ['check-push'], pushLine('refs/heads/feature', 'b'.repeat(40)),
+        );
+        assert.equal(nullResult.status, 2);
+        assert.doesNotMatch(nullResult.stderr, /TypeError/);
+    } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test('review ledger rejects an invalid gate on PASS', () => {
+    const { dir, files } = fixture();
+    try {
+        const packet = withGate(packetFixture(dir));
+        const bad = {
+            ...packet,
+            gate: { ...packet.gate, steps: [] },
+        };
+        bad.packet_hash = packetHash(bad);
+        const packetFile = writeJson(files, 'bad-gate.json', bad);
+        const verdictFile = writeJson(files, 'bad-gate-verdict.json', verdictFor(bad));
+        const result = appendVerdict(dir, packetFile, verdictFile);
+        assert.equal(result.status, 2);
+        assert.match(result.stderr, /gate steps/);
+    } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+        fs.rmSync(files, { recursive: true, force: true });
+    }
+});
+
 test('install hooks adds freeze checks to pre-commit and pre-push', () => {
-    const { dir, git } = fixture();
+    const { dir, files, git } = fixture();
     try {
         const installed = spawnSync(process.execPath, [
             path.join(dir, 'scripts', 'install-hooks.mjs'),
@@ -242,11 +450,30 @@ test('install hooks adds freeze checks to pre-commit and pre-push', () => {
         assert.equal(installed.status, 0, installed.stderr);
         const hooks = git('rev-parse', '--git-path', 'hooks');
         const preCommit = fs.readFileSync(path.join(dir, hooks, 'pre-commit'), 'utf8');
+        const preMerge = fs.readFileSync(path.join(dir, hooks, 'pre-merge-commit'), 'utf8');
         const prePush = fs.readFileSync(path.join(dir, hooks, 'pre-push'), 'utf8');
         assert.match(preCommit, /review-freeze\.mjs" check-commit/);
         assert.match(preCommit, /precommit\.mjs/);
+        assert.match(preMerge, /review-freeze\.mjs" check-commit/);
         assert.match(prePush, /review-freeze\.mjs" check-push/);
+
+        const packetFile = writeJson(files, 'packet.json', packetFixture(dir));
+        assert.equal(
+            runFreeze(dir, ['open', '--packet', packetFile]).status,
+            0,
+        );
+        git('checkout', '-b', 'side');
+        fs.writeFileSync(path.join(dir, 'side.txt'), 'side\n');
+        git('add', 'side.txt');
+        git('commit', '-m', 'side');
+        git('checkout', 'feature');
+        const merge = spawnSync('git', ['merge', '--no-ff', 'side', '-m', 'merge'], {
+            cwd: dir, encoding: 'utf8',
+        });
+        assert.notEqual(merge.status, 0);
+        assert.match(`${merge.stdout}${merge.stderr}`, /commit blocked/);
     } finally {
         fs.rmSync(dir, { recursive: true, force: true });
+        fs.rmSync(files, { recursive: true, force: true });
     }
 });

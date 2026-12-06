@@ -239,6 +239,40 @@ function appendEntry(file, entry) {
     });
 }
 
+function validateGate(packet) {
+    const gate = packet.gate;
+    if (!gate || typeof gate !== 'object' || Array.isArray(gate)) {
+        fail('PASS requires a gate record');
+    }
+    if (gate.result !== 'PASS') fail('PASS requires a green gate');
+    if (!isFullHash(gate.sha)) fail('gate sha is not a full sha256');
+    if (!Array.isArray(gate.steps) || gate.steps.length === 0) {
+        fail('gate steps must be non-empty');
+    }
+    let bound = false;
+    for (let index = 0; index < gate.steps.length; index += 1) {
+        const step = gate.steps[index];
+        if (!step || typeof step !== 'object' || Array.isArray(step)) {
+            fail(`gate step ${index} must be an object`);
+        }
+        if (typeof step.name !== 'string' || !step.name) {
+            fail(`gate step ${index} name must be a non-empty string`);
+        }
+        if (step.exit_code !== 0) fail(`gate step ${index} did not pass`);
+        if (!isFullHash(step.log_sha256)) fail(`gate step ${index} log hash is invalid`);
+        if (step.log_sha256 === gate.sha) bound = true;
+    }
+    if (!bound) fail('gate sha does not bind a step log');
+    if (gate.expires_at !== null) {
+        const expiry = Date.parse(gate.expires_at);
+        if (!Number.isFinite(expiry) || expiry <= Date.now()) fail('gate is expired');
+    }
+    const test = packet.test;
+    if (!test || test.exit_code !== 0) fail('PASS requires green test evidence');
+    if (!isFullHash(test.log_sha256)) fail('test log hash is invalid');
+    if (test.log_sha256 !== gate.sha) fail('gate sha does not match the test log');
+}
+
 function validate(packet, verdict, storedHash) {
     if (packet.schema !== 'review-packet/2') {
         fail(`unsupported packet schema: ${String(packet.schema)}`);
@@ -336,6 +370,9 @@ function validate(packet, verdict, storedHash) {
     }
     if (verdict.verdict === 'PASS' && packet.worktree === 'provisional') {
         fail('PASS is not allowed for a provisional packet');
+    }
+    if (verdict.verdict === 'PASS' && packet.gate !== null) {
+        validateGate(packet);
     }
     for (let index = 0; index < verdict.findings.length; index += 1) {
         const finding = verdict.findings[index];
@@ -449,6 +486,8 @@ function makeEntry(packet, verdict, storedHash) {
         gate: packet.gate ?? null,
         gate_sha: packet.gate ? sha256(canonical(packet.gate)) : null,
         gate_result: packet.gate?.result ?? null,
+        test_exit_code: packet.test?.exit_code ?? null,
+        test_log_sha256: packet.test?.log_sha256 ?? null,
         freeze_mode: packet.freeze_mode ?? null,
         signed_at: verdict.signed_at || new Date().toISOString(),
     };
