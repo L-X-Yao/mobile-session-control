@@ -38,6 +38,38 @@ const hooks = {
     'pre-merge-commit': '#!/bin/sh\n'
         + `# ${MARKER}\n`
         + 'exec node "$(git rev-parse --show-toplevel)/scripts/review-freeze.mjs" check-commit\n',
+    'commit-msg': '#!/bin/sh\n'
+        + `# ${MARKER}\n`
+        + 'marker="$(git rev-parse --git-path review-hook-ok)"\n'
+        + 'git rev-parse HEAD > "$marker" 2>/dev/null || true\n',
+    'post-commit': '#!/bin/sh\n'
+        + `# ${MARKER}\n`
+        + 'marker="$(git rev-parse --git-path review-hook-ok)"\n'
+        + 'if [ -f "$marker" ]; then rm -f "$marker"; else\n'
+        + '  node "$(git rev-parse --show-toplevel)/scripts/review-bypass.mjs" record '
+        + '--action commit --commit "$(git rev-parse HEAD)" '
+        + '--reason "unrecorded --no-verify" --approved-by UNKNOWN\n'
+        + 'fi\n'
+        + 'seen="$(git rev-parse --git-path review-post-commit-ok)"\n'
+        + 'git rev-parse HEAD > "$seen" 2>/dev/null || true\n',
+    'post-merge': '#!/bin/sh\n'
+        + `# ${MARKER}\n`
+        + 'squash="$(git rev-parse --git-path SQUASH_MSG)"\n'
+        + 'if [ -f "$squash" ]; then exit 0; fi\n'
+        + 'parents="$(git rev-list --parents -n 1 HEAD | wc -w)"\n'
+        + 'if [ "$parents" -le 2 ]; then exit 0; fi\n'
+        + 'seen="$(git rev-parse --git-path review-post-commit-ok)"\n'
+        + 'head="$(git rev-parse HEAD)"\n'
+        + 'if [ -f "$seen" ] && [ "$(cat "$seen")" = "$head" ]; then\n'
+        + '  rm -f "$seen"; exit 0;\n'
+        + 'fi\n'
+        + 'rm -f "$seen"\n'
+        + 'marker="$(git rev-parse --git-path review-hook-ok)"\n'
+        + 'if [ -f "$marker" ]; then rm -f "$marker"; else\n'
+        + '  node "$(git rev-parse --show-toplevel)/scripts/review-bypass.mjs" record '
+        + '--action commit --commit "$head" '
+        + '--reason "unrecorded --no-verify merge" --approved-by UNKNOWN\n'
+        + 'fi\n',
     'pre-push': '#!/bin/sh\n'
         + `# ${MARKER}\n`
         + 'exec node "$(git rev-parse --show-toplevel)/scripts/review-freeze.mjs" check-push\n',

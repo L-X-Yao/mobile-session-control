@@ -17,6 +17,10 @@ const WORKFLOW_RULES = fileURLToPath(
 );
 const LEDGER = fileURLToPath(new URL('../../../scripts/review-ledger.mjs', import.meta.url));
 const FREEZE = fileURLToPath(new URL('../../../scripts/review-freeze.mjs', import.meta.url));
+const SCAN = fileURLToPath(
+    new URL('../../../scripts/review-content-scan.mjs', import.meta.url),
+);
+const BYPASS = fileURLToPath(new URL('../../../scripts/review-bypass.mjs', import.meta.url));
 const INSTALL_HOOKS = fileURLToPath(
     new URL('../../../scripts/install-hooks.mjs', import.meta.url),
 );
@@ -32,6 +36,8 @@ function fixture() {
         [REVIEW, 'review-packet.mjs'],
         [REVIEW_LIB, 'review-packet-lib.mjs'],
         [WORKFLOW_RULES, 'workflow-rules.mjs'],
+        [SCAN, 'review-content-scan.mjs'],
+        [BYPASS, 'review-bypass.mjs'],
         [LEDGER, 'review-ledger.mjs'],
         [FREEZE, 'review-freeze.mjs'],
         [INSTALL_HOOKS, 'install-hooks.mjs'],
@@ -72,6 +78,7 @@ function fixture() {
         git,
         common,
         freeze: path.join(common, 'review-freeze.json'),
+        history: path.join(common, 'review-freeze-history.jsonl'),
         ledger: path.join(common, 'review-ledger.jsonl'),
     };
 }
@@ -163,7 +170,7 @@ function pushLine(ref, sha) {
 }
 
 test('review freeze opens, blocks commits, and supersedes', () => {
-    const { dir, files, freeze } = fixture();
+    const { dir, files, common, freeze } = fixture();
     try {
         const packet = packetFixture(dir);
         const packetFile = writeJson(files, 'packet.json', packet);
@@ -177,7 +184,13 @@ test('review freeze opens, blocks commits, and supersedes', () => {
         assert.equal(blocked.status, 2);
         assert.match(blocked.stderr, /commit blocked/);
 
-        const closed = runFreeze(dir, ['close']);
+        const noVerdictClose = runFreeze(dir, ['close']);
+        assert.equal(noVerdictClose.status, 2);
+        assert.match(noVerdictClose.stderr, /recorded verdict/);
+        const closed = runFreeze(dir, [
+            'close', '--supersede', '--approved-by', 'test-user',
+            '--reason', 'test close',
+        ]);
         assert.equal(closed.status, 0, closed.stderr);
         const allowed = runFreeze(dir, ['check-commit']);
         assert.equal(allowed.status, 0, allowed.stderr);
@@ -212,8 +225,33 @@ test('review freeze opens, blocks commits, and supersedes', () => {
         const conflict = runFreeze(dir, ['open', '--packet', otherFile]);
         assert.equal(conflict.status, 2);
         assert.match(conflict.stderr, /active freeze/);
-        const superseded = runFreeze(dir, ['open', '--packet', otherFile, '--supersede']);
+        const noApproval = runFreeze(dir, ['open', '--packet', otherFile, '--supersede']);
+        assert.equal(noApproval.status, 2);
+        assert.match(noApproval.stderr, /approved-by/);
+        const bidi = runFreeze(dir, [
+            'open', '--packet', otherFile, '--supersede',
+            '--approved-by', 'test-user', '--reason', 'bad\u202ereason',
+        ]);
+        assert.equal(bidi.status, 2);
+        assert.match(bidi.stderr, /control characters/);
+        const superseded = runFreeze(dir, [
+            'open', '--packet', otherFile, '--supersede',
+            '--approved-by', 'test-user', '--reason', 'test supersede',
+        ]);
         assert.equal(superseded.status, 0, superseded.stderr);
+        const closedSupersede = runFreeze(dir, [
+            'close', '--supersede', '--approved-by', 'test-user',
+            '--reason', 'close supersede',
+        ]);
+        assert.equal(closedSupersede.status, 0, closedSupersede.stderr);
+        const history = fs.readFileSync(
+            path.join(common, 'review-freeze-history.jsonl'), 'utf8',
+        ).trim().split('\n').map(JSON.parse);
+        assert.ok(history.some((row) => (
+            row.action === 'supersede-close'
+            && row.approved_by === 'test-user'
+            && row.reason === 'close supersede'
+        )));
     } finally {
         fs.rmSync(dir, { recursive: true, force: true });
         fs.rmSync(files, { recursive: true, force: true });
@@ -658,10 +696,16 @@ test('install hooks adds freeze checks to pre-commit and pre-push', () => {
         const hooks = git('rev-parse', '--git-path', 'hooks');
         const preCommit = fs.readFileSync(path.join(dir, hooks, 'pre-commit'), 'utf8');
         const preMerge = fs.readFileSync(path.join(dir, hooks, 'pre-merge-commit'), 'utf8');
+        const commitMsg = fs.readFileSync(path.join(dir, hooks, 'commit-msg'), 'utf8');
+        const postCommit = fs.readFileSync(path.join(dir, hooks, 'post-commit'), 'utf8');
+        const postMerge = fs.readFileSync(path.join(dir, hooks, 'post-merge'), 'utf8');
         const prePush = fs.readFileSync(path.join(dir, hooks, 'pre-push'), 'utf8');
         assert.match(preCommit, /review-freeze\.mjs" check-commit/);
         assert.match(preCommit, /precommit\.mjs/);
         assert.match(preMerge, /review-freeze\.mjs" check-commit/);
+        assert.match(commitMsg, /review-hook-ok/);
+        assert.match(postCommit, /review-bypass\.mjs" record/);
+        assert.match(postMerge, /unrecorded --no-verify merge/);
         assert.match(prePush, /review-freeze\.mjs" check-push/);
 
         const packetFile = writeJson(files, 'packet.json', packetFixture(dir));
@@ -682,5 +726,273 @@ test('install hooks adds freeze checks to pre-commit and pre-push', () => {
     } finally {
         fs.rmSync(dir, { recursive: true, force: true });
         fs.rmSync(files, { recursive: true, force: true });
+    }
+});
+
+test('a normal merge does not create a bypass record', () => {
+    const { dir, git } = fixture();
+    try {
+        const installed = spawnSync(process.execPath, [
+            path.join(dir, 'scripts', 'install-hooks.mjs'),
+        ], { cwd: dir, encoding: 'utf8' });
+        assert.equal(installed.status, 0, installed.stderr);
+        git('checkout', '-b', 'side');
+        fs.writeFileSync(path.join(dir, 'side.txt'), 'side\n');
+        git('add', 'side.txt');
+        git('commit', '-m', 'side');
+        git('checkout', 'feature');
+        const merge = spawnSync('git', ['merge', '--no-ff', 'side', '-m', 'merge'], {
+            cwd: dir, encoding: 'utf8',
+        });
+        assert.equal(merge.status, 0, merge.stderr);
+        const check = spawnSync(process.execPath, [
+            path.join(dir, 'scripts', 'review-bypass.mjs'), 'check',
+        ], { cwd: dir, encoding: 'utf8' });
+        assert.equal(check.status, 0, `${check.stderr}${check.stdout}`);
+    } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test('a conflicted merge resolved with --no-verify is recorded', () => {
+    const { dir, git } = fixture();
+    try {
+        const installed = spawnSync(process.execPath, [
+            path.join(dir, 'scripts', 'install-hooks.mjs'),
+        ], { cwd: dir, encoding: 'utf8' });
+        assert.equal(installed.status, 0, installed.stderr);
+        git('checkout', '-b', 'side', 'main');
+        fs.writeFileSync(path.join(dir, 'feature.txt'), 'side\n');
+        git('add', 'feature.txt');
+        git('commit', '-m', 'side');
+        git('checkout', 'feature');
+        const conflicted = spawnSync('git', ['merge', 'side'], {
+            cwd: dir, encoding: 'utf8',
+        });
+        assert.notEqual(conflicted.status, 0);
+        fs.writeFileSync(path.join(dir, 'feature.txt'), 'resolved\n');
+        git('add', 'feature.txt');
+        const resolved = spawnSync('git', ['commit', '--no-verify', '-m', 'resolve'], {
+            cwd: dir, encoding: 'utf8',
+        });
+        assert.equal(resolved.status, 0, resolved.stderr);
+        const check = spawnSync(process.execPath, [
+            path.join(dir, 'scripts', 'review-bypass.mjs'), 'check',
+        ], { cwd: dir, encoding: 'utf8' });
+        assert.equal(check.status, 1);
+        assert.match(check.stdout, /unrecorded --no-verify/);
+    } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test('a normal conflicted merge leaves no stale marker', () => {
+    const { dir, git } = fixture();
+    try {
+        const installed = spawnSync(process.execPath, [
+            path.join(dir, 'scripts', 'install-hooks.mjs'),
+        ], { cwd: dir, encoding: 'utf8' });
+        assert.equal(installed.status, 0, installed.stderr);
+        git('checkout', '-b', 'side', 'main');
+        fs.writeFileSync(path.join(dir, 'feature.txt'), 'side\n');
+        git('add', 'feature.txt');
+        git('commit', '-m', 'side');
+        git('checkout', 'feature');
+        spawnSync('git', ['merge', 'side'], { cwd: dir, encoding: 'utf8' });
+        fs.writeFileSync(path.join(dir, 'feature.txt'), 'resolved\n');
+        git('add', 'feature.txt');
+        git('commit', '-m', 'resolve');
+        const clean = spawnSync(process.execPath, [
+            path.join(dir, 'scripts', 'review-bypass.mjs'), 'check',
+        ], { cwd: dir, encoding: 'utf8' });
+        assert.equal(clean.status, 0, `${clean.stderr}${clean.stdout}`);
+
+        fs.writeFileSync(path.join(dir, 'next.txt'), 'next\n');
+        git('add', 'next.txt');
+        const bypass = spawnSync('git', ['commit', '--no-verify', '-m', 'bypass'], {
+            cwd: dir, encoding: 'utf8',
+        });
+        assert.equal(bypass.status, 0, bypass.stderr);
+        const check = spawnSync(process.execPath, [
+            path.join(dir, 'scripts', 'review-bypass.mjs'), 'check',
+        ], { cwd: dir, encoding: 'utf8' });
+        assert.equal(check.status, 1);
+        assert.match(check.stdout, /unrecorded --no-verify/);
+    } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test('fast-forward and squash merges do not create bypass records', () => {
+    for (const mode of ['--ff-only', '--squash']) {
+        const { dir, git } = fixture();
+        try {
+            const installed = spawnSync(process.execPath, [
+                path.join(dir, 'scripts', 'install-hooks.mjs'),
+            ], { cwd: dir, encoding: 'utf8' });
+            assert.equal(installed.status, 0, installed.stderr);
+            git('checkout', '-b', 'side');
+            fs.writeFileSync(path.join(dir, 'side.txt'), 'side\n');
+            git('add', 'side.txt');
+            git('commit', '-m', 'side');
+            git('checkout', 'feature');
+            const merge = spawnSync('git', ['merge', mode, 'side'], {
+                cwd: dir, encoding: 'utf8',
+            });
+            assert.equal(merge.status, 0, merge.stderr);
+            const check = spawnSync(process.execPath, [
+                path.join(dir, 'scripts', 'review-bypass.mjs'), 'check',
+            ], { cwd: dir, encoding: 'utf8' });
+            assert.equal(check.status, 0, `${mode}: ${check.stderr}${check.stdout}`);
+        } finally {
+            fs.rmSync(dir, { recursive: true, force: true });
+        }
+    }
+});
+
+test('post-merge records a --no-verify merge bypass', () => {
+    const { dir, files, git } = fixture();
+    try {
+        const installed = spawnSync(process.execPath, [
+            path.join(dir, 'scripts', 'install-hooks.mjs'),
+        ], { cwd: dir, encoding: 'utf8' });
+        assert.equal(installed.status, 0, installed.stderr);
+        const packetFile = writeJson(files, 'packet.json', packetFixture(dir));
+        assert.equal(runFreeze(dir, ['open', '--packet', packetFile]).status, 0);
+        git('checkout', '-b', 'side');
+        fs.writeFileSync(path.join(dir, 'side.txt'), 'side\n');
+        git('add', 'side.txt');
+        git('commit', '-m', 'side');
+        git('checkout', 'feature');
+        const merge = spawnSync('git', ['merge', '--no-verify', '--no-ff', 'side', '-m', 'merge'], {
+            cwd: dir, encoding: 'utf8',
+        });
+        assert.equal(merge.status, 0, merge.stderr);
+        const check = spawnSync(process.execPath, [
+            path.join(dir, 'scripts', 'review-bypass.mjs'), 'check',
+        ], { cwd: dir, encoding: 'utf8' });
+        assert.equal(check.status, 1);
+        assert.match(check.stdout, /unrecorded --no-verify merge/);
+    } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+        fs.rmSync(files, { recursive: true, force: true });
+    }
+});
+
+test('a stale marker after commit-msg failure does not hide a bypass', () => {
+    const { dir, git } = fixture();
+    try {
+        const installed = spawnSync(process.execPath, [
+            path.join(dir, 'scripts', 'install-hooks.mjs'),
+        ], { cwd: dir, encoding: 'utf8' });
+        assert.equal(installed.status, 0, installed.stderr);
+        const hooks = git('rev-parse', '--git-path', 'hooks');
+        const commitMsg = path.join(dir, hooks, 'commit-msg');
+        fs.writeFileSync(commitMsg, '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+        fs.chmodSync(commitMsg, 0o755);
+        fs.writeFileSync(path.join(dir, 'normal.txt'), 'normal\n');
+        git('add', 'normal.txt');
+        const failed = spawnSync('git', ['commit', '-m', 'will fail'], {
+            cwd: dir, encoding: 'utf8',
+        });
+        assert.notEqual(failed.status, 0);
+        fs.writeFileSync(commitMsg, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+        fs.chmodSync(commitMsg, 0o755);
+        const bypass = spawnSync('git', ['commit', '--no-verify', '-m', 'bypass'], {
+            cwd: dir, encoding: 'utf8',
+        });
+        assert.equal(bypass.status, 0, bypass.stderr);
+        const check = spawnSync(process.execPath, [
+            path.join(dir, 'scripts', 'review-bypass.mjs'), 'check',
+        ], { cwd: dir, encoding: 'utf8' });
+        assert.equal(check.status, 1);
+        assert.match(check.stdout, /unrecorded --no-verify/);
+    } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test('root and cancelled commits do not hide a later bypass', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'msc-review-root-'));
+    try {
+        fs.mkdirSync(path.join(dir, 'scripts'));
+        for (const [source, name] of [
+            [REVIEW, 'review-packet.mjs'],
+            [REVIEW_LIB, 'review-packet-lib.mjs'],
+            [WORKFLOW_RULES, 'workflow-rules.mjs'],
+            [SCAN, 'review-content-scan.mjs'],
+            [BYPASS, 'review-bypass.mjs'],
+            [LEDGER, 'review-ledger.mjs'],
+            [FREEZE, 'review-freeze.mjs'],
+            [INSTALL_HOOKS, 'install-hooks.mjs'],
+        ]) {
+            fs.copyFileSync(source, path.join(dir, 'scripts', name));
+        }
+        fs.writeFileSync(
+            path.join(dir, 'scripts', 'precommit.mjs'), 'process.exit(0);\n',
+        );
+        const git = (...args) => {
+            const result = spawnSync('git', args, { cwd: dir, encoding: 'utf8' });
+            assert.equal(result.status, 0, result.stderr);
+            return result.stdout.trim();
+        };
+        git('init', '-b', 'main');
+        git('config', 'user.email', 'test@example.invalid');
+        git('config', 'user.name', 'Test');
+        fs.writeFileSync(path.join(dir, 'base.txt'), 'base\n');
+        git('add', 'base.txt');
+        const installed = spawnSync(process.execPath, [
+            path.join(dir, 'scripts', 'install-hooks.mjs'),
+        ], { cwd: dir, encoding: 'utf8' });
+        assert.equal(installed.status, 0, installed.stderr);
+        git('commit', '-m', 'root');
+        const clean = spawnSync(process.execPath, [
+            path.join(dir, 'scripts', 'review-bypass.mjs'), 'check',
+        ], { cwd: dir, encoding: 'utf8' });
+        assert.equal(clean.status, 0, `${clean.stderr}${clean.stdout}`);
+
+        fs.writeFileSync(path.join(dir, 'next.txt'), 'next\n');
+        git('add', 'next.txt');
+        const cancelled = spawnSync('git', ['commit'], {
+            cwd: dir, encoding: 'utf8', env: { ...process.env, GIT_EDITOR: 'false' },
+        });
+        assert.notEqual(cancelled.status, 0);
+        const bypass = spawnSync('git', ['commit', '--no-verify', '-m', 'bypass'], {
+            cwd: dir, encoding: 'utf8',
+        });
+        assert.equal(bypass.status, 0, bypass.stderr);
+        const check = spawnSync(process.execPath, [
+            path.join(dir, 'scripts', 'review-bypass.mjs'), 'check',
+        ], { cwd: dir, encoding: 'utf8' });
+        assert.equal(check.status, 1);
+        assert.match(check.stdout, /unrecorded --no-verify/);
+    } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test('post-commit records an unrecorded --no-verify commit', () => {
+    const { dir, git } = fixture();
+    try {
+        const installed = spawnSync(process.execPath, [
+            path.join(dir, 'scripts', 'install-hooks.mjs'),
+        ], { cwd: dir, encoding: 'utf8' });
+        assert.equal(installed.status, 0, installed.stderr);
+        fs.writeFileSync(path.join(dir, 'normal.txt'), 'normal\n');
+        git('add', 'normal.txt');
+        git('commit', '-m', 'normal');
+        fs.writeFileSync(path.join(dir, 'bypass.txt'), 'bypass\n');
+        git('add', 'bypass.txt');
+        const bypassCommit = spawnSync('git', ['commit', '--no-verify', '-m', 'bypass'], {
+            cwd: dir, encoding: 'utf8',
+        });
+        assert.equal(bypassCommit.status, 0, bypassCommit.stderr);
+        const check = spawnSync(process.execPath, [
+            path.join(dir, 'scripts', 'review-bypass.mjs'), 'check',
+        ], { cwd: dir, encoding: 'utf8' });
+        assert.equal(check.status, 1);
+        assert.match(check.stdout, /unrecorded --no-verify/);
+    } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
     }
 });
