@@ -33,7 +33,14 @@ const MARKER = 'MSC-WORKFLOW-HOOK';
 const hooks = {
     'pre-commit': '#!/bin/sh\n'
         + `# ${MARKER}\n`
+        + 'node "$(git rev-parse --show-toplevel)/scripts/review-freeze.mjs" check-commit || exit $?\n'
         + 'exec node "$(git rev-parse --show-toplevel)/scripts/precommit.mjs"\n',
+    'pre-merge-commit': '#!/bin/sh\n'
+        + `# ${MARKER}\n`
+        + 'exec node "$(git rev-parse --show-toplevel)/scripts/review-freeze.mjs" check-commit\n',
+    'pre-push': '#!/bin/sh\n'
+        + `# ${MARKER}\n`
+        + 'exec node "$(git rev-parse --show-toplevel)/scripts/review-freeze.mjs" check-push\n',
 };
 for (const [name, content] of Object.entries(hooks)) {
     const target = path.join(hooksDir, name);

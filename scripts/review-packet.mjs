@@ -242,6 +242,7 @@ let testEvidence = {
     ran_by: null,
     evidence_level: 'NO_DATA',
     log_sha256: null,
+    log_path: null,
 };
 let testStdout = '';
 let testStderr = '';
@@ -269,17 +270,38 @@ if (withTests) {
         }
         fail('tests failed', verify.status || 1);
     }
-    const pass = `${testStdout}${testStderr}`.match(/OK cli tests(?: \((\d+)\))?/);
+    const testLog = `${testStdout}${testStderr}`;
+    const pass = testLog.match(/^OK cli tests \((\d+)\)$/m);
+    if (!pass) fail('cannot parse the CLI test count', 1);
+    if (!/^OK all offline checks$/m.test(testLog)) {
+        fail('offline checks did not report success', 1);
+    }
     testEvidence = {
         command: 'node scripts/verify.mjs',
         exit_code: verify.status,
-        passed: pass && pass[1] ? Number(pass[1]) : null,
+        passed: Number(pass[1]),
         failed: 0,
         skipped: null,
         ran_by: 'implementer',
         evidence_level: 'offline',
         log_sha256: sha256(`${testStdout}${testStderr}`),
     };
+    if (jsonMode && outPath) {
+        const logPath = path.resolve(`${outPath}.test.log`);
+        try {
+            fs.writeFileSync(logPath, `${testStdout}${testStderr}`, {
+                flag: 'wx',
+                mode: 0o600,
+            });
+            fs.chmodSync(logPath, 0o600);
+        } catch (error) {
+            fail(`cannot write test log: ${error.code || 'write error'}`);
+        }
+        const relative = path.relative(ROOT, logPath);
+        testEvidence.log_path = relative.startsWith('..') || path.isAbsolute(relative)
+            ? logPath
+            : relative;
+    }
 }
 
 function slug(value) {
@@ -292,6 +314,7 @@ function slug(value) {
 const taskId = taskIdArg
     ?? `msc-${new Date().toISOString().slice(0, 10)}-${slug(branch === 'HEAD' ? `detached-${head}` : branch) || head}`;
 
+const createdAt = new Date().toISOString();
 const packet = {
     schema: 'review-packet/2',
     project: 'msc',
@@ -312,10 +335,22 @@ const packet = {
     brief,
     test: testEvidence,
     env_lock: envLock,
-    gate: null,
+    gate: withTests ? {
+        name: 'offline-tests',
+        sha: testEvidence.log_sha256,
+        epoch: createdAt,
+        steps: [{
+            name: testEvidence.command,
+            exit_code: testEvidence.exit_code,
+            log_sha256: testEvidence.log_sha256,
+        }],
+        result: 'PASS',
+        expires_at: null,
+        acceptance: [],
+    } : null,
     evidence: null,
     blind: false,
-    created_at: new Date().toISOString(),
+    created_at: createdAt,
     tool_version: 'msc-review-packet/1',
 };
 packet.packet_hash = packetHash(packet);

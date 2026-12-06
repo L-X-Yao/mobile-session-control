@@ -28,7 +28,7 @@ tools; do not infer it from a display name.
 | 2. Classify | Separate pure code/docs from gated actions; write an exact manifest for a gated action | Manifest, user approval |
 | 3. Implement | One concern per batch; fake/loopback by default; regression tests with the change | Diff |
 | 4. Verify | `npm test`; `npm run precommit` requires the index to match the working tree, checks staged paths and blobs, then runs the suite | Test counts |
-| 5. Review | Independent review when triggered; pin the review packet | Review packet |
+| 5. Review | Independent review when triggered; pin the review packet and freeze the candidate | Review packet, freeze record |
 | 6. Approve | Routine merge/push after PASS + green gate + ledger entry; explicit user approval for release, tag, flash, params, flight, deployment or real action | Ledger entry, user message |
 | 7. Close out | Clean tree, remove temporary review worktrees, update `.local/CONTEXT-HANDOFF.md`, record HEAD | `git status`, `git worktree list` |
 
@@ -70,7 +70,9 @@ Add `--json` for the machine-readable `review-packet/2` object; `--out <path>`
 also writes it owner-only and refuses to overwrite an existing packet. The
 JSON packet pins full base/head tree SHAs, the worktree state, test evidence and
 a canonical `packet_hash`; text output remains the default.
-`--json --with-tests` records the test exit code, counts and log hash.
+`--json --with-tests --out <path>` records the test exit code, counts and log
+hash, and writes the raw test log to `<path>.test.log` (0600), referenced by
+`test.log_path`.
 
 If the implementer changes the patch after review, regenerate the packet and
 request a re-review. Reviewing an older `HEAD` does not cover newer changes.
@@ -99,15 +101,46 @@ The default ledger is
 `$(git rev-parse --path-format=absolute --git-common-dir)/review-ledger.jsonl`.
 It is private machine state: owner-only (0600), append-only, never committed and
 never copied into public docs. The command recomputes `packet_hash`, rejects a
-PASS on a provisional packet, rejects a `fixed` finding without a resolvable
-`fail_first_commit`, and deduplicates an identical packet/model/session/verdict
-row. `query` filters with `--diff-sha`, `--model` or `--task-id`.
+PASS on a provisional packet, rejects an invalid packet gate on PASS (including
+a missing or mismatched 0600 test log), rejects a `fixed` finding without a
+resolvable `fail_first_commit`, and deduplicates an identical
+packet/model/session/verdict row. Each row stores the packet, verdict and test
+log paths so the push hook can re-verify them. `query` filters with
+`--diff-sha`, `--model` or `--task-id`.
 
 The review reply carries the shared review block with the project additions
 `schema`, `packet_hash`, `diff_sha256`, `model`, `session`, `review_kind` and
 `verdict`. A block missing them is not ledger-ready. A finding uses
 `status: open|fixed|declined`; `fixed` also needs a resolvable
 `fail_first_commit`.
+
+## Freeze and push hook
+
+`npm run review:freeze -- open --packet <packet.json>` freezes a clean committed
+candidate in a 0600 record under the git common directory. `close` releases it;
+`close --supersede` replaces it; `status` prints it. A no-base packet cannot be
+frozen.
+
+`npm run hooks:install` installs local process hooks:
+
+- `pre-commit` and `pre-merge-commit` reject a new commit or merge commit while
+  the current candidate branch is frozen; close or supersede the freeze first.
+- `pre-push` requires the latest ledger verdict for each
+  task/head/reviewer/model to be PASS, so a regenerated packet's later
+  FAIL/NO_GO/STALE supersedes an older PASS on the same head. The gate must be
+  green (non-empty steps, bound non-expired test log, packet/verdict paths
+  re-verified), no open high/medium finding may remain, and the pushed tip must
+  be either the reviewed head or a merge of exactly the reviewed head and base.
+  The hook reruns `scripts/verify.mjs` in a temporary detached worktree at the
+  reviewed head and requires the same green test result and CLI test count as
+  the packet. The secret/path scan count is environment-dependent and is not
+  compared, so ignored build files in the implementer checkout do not cause a
+  false rejection. A log from another worktree or a hand-written log does not
+  authorize a push. Non-fast-forward pushes, branch/tag deletion and tag pushes
+  are rejected; those need explicit user approval.
+
+Hooks are local process controls. `--no-verify` bypasses them and is not user
+approval.
 
 ## Severity and resolution
 
@@ -158,6 +191,7 @@ packet. The reviewer confirms the fix and states whether any high/medium remain.
 | `npm run precommit` | Reject staged private/runtime files, require a clean working tree, then run `npm test` |
 | `npm run review:packet` | Produce the pinned review packet; `--json`/`--out` emit the machine-readable packet |
 | `npm run review:ledger` | Append or query the private review ledger |
+| `npm run review:freeze` | Freeze, close or inspect the active candidate |
 | `npm run scenario` | Offline fake-host end-to-end slice with a JSON report |
 | `npm run bench` | Offline latency/RSS benchmark against the fake host |
 | `npm run p0:gate` | Claude capability gate, offline test suite and the normal managed e2e |

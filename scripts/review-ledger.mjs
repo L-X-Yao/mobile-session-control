@@ -239,6 +239,81 @@ function appendEntry(file, entry) {
     });
 }
 
+function checkTestLog(packet) {
+    const test = packet.test;
+    if (!test || typeof test.log_path !== 'string' || !test.log_path) {
+        fail('test log path is missing');
+    }
+    const full = path.isAbsolute(test.log_path)
+        ? test.log_path
+        : path.resolve(ROOT, test.log_path);
+    let stat;
+    try {
+        stat = fs.lstatSync(full);
+    } catch {
+        fail('test log is missing');
+    }
+    if (!stat.isFile() || stat.isSymbolicLink()) {
+        fail('test log must be a regular file');
+    }
+    if (stat.uid !== process.getuid()) fail('test log is not owned by this user');
+    if ((stat.mode & 0o077) !== 0) fail('test log permissions must be 0600');
+    let content;
+    try {
+        content = fs.readFileSync(full);
+    } catch {
+        fail('test log cannot be read');
+    }
+    const hash = sha256(content);
+    if (hash !== test.log_sha256) fail('test log hash does not match');
+    if (hash !== packet.gate.sha) fail('test log does not match the gate sha');
+    const text = content.toString('utf8');
+    const pass = text.match(/^OK cli tests \((\d+)\)$/m);
+    if (!pass) fail('test log is missing the CLI test count');
+    if (Number(pass[1]) !== test.passed) fail('test log count does not match');
+    if (!/^OK all offline checks$/m.test(text)) {
+        fail('test log is missing the offline success marker');
+    }
+}
+
+function validateGate(packet) {
+    const gate = packet.gate;
+    if (!gate || typeof gate !== 'object' || Array.isArray(gate)) {
+        fail('PASS requires a gate record');
+    }
+    if (gate.result !== 'PASS') fail('PASS requires a green gate');
+    if (!isFullHash(gate.sha)) fail('gate sha is not a full sha256');
+    if (!Array.isArray(gate.steps) || gate.steps.length === 0) {
+        fail('gate steps must be non-empty');
+    }
+    let bound = false;
+    for (let index = 0; index < gate.steps.length; index += 1) {
+        const step = gate.steps[index];
+        if (!step || typeof step !== 'object' || Array.isArray(step)) {
+            fail(`gate step ${index} must be an object`);
+        }
+        if (typeof step.name !== 'string' || !step.name) {
+            fail(`gate step ${index} name must be a non-empty string`);
+        }
+        if (step.exit_code !== 0) fail(`gate step ${index} did not pass`);
+        if (!isFullHash(step.log_sha256)) fail(`gate step ${index} log hash is invalid`);
+        if (step.log_sha256 === gate.sha) bound = true;
+    }
+    if (!bound) fail('gate sha does not bind a step log');
+    if (gate.expires_at !== null) {
+        const expiry = Date.parse(gate.expires_at);
+        if (!Number.isFinite(expiry) || expiry <= Date.now()) fail('gate is expired');
+    }
+    const test = packet.test;
+    if (!test || test.exit_code !== 0) fail('PASS requires green test evidence');
+    if (!Number.isInteger(test.passed) || test.passed < 0) {
+        fail('test passed count is invalid');
+    }
+    if (!isFullHash(test.log_sha256)) fail('test log hash is invalid');
+    if (test.log_sha256 !== gate.sha) fail('gate sha does not match the test log');
+    checkTestLog(packet);
+}
+
 function validate(packet, verdict, storedHash) {
     if (packet.schema !== 'review-packet/2') {
         fail(`unsupported packet schema: ${String(packet.schema)}`);
@@ -337,6 +412,9 @@ function validate(packet, verdict, storedHash) {
     if (verdict.verdict === 'PASS' && packet.worktree === 'provisional') {
         fail('PASS is not allowed for a provisional packet');
     }
+    if (verdict.verdict === 'PASS' && packet.gate !== null) {
+        validateGate(packet);
+    }
     for (let index = 0; index < verdict.findings.length; index += 1) {
         const finding = verdict.findings[index];
         if (!finding || typeof finding !== 'object' || Array.isArray(finding)) {
@@ -403,7 +481,7 @@ function validate(packet, verdict, storedHash) {
     }
 }
 
-function makeEntry(packet, verdict, storedHash) {
+function makeEntry(packet, verdict, storedHash, paths) {
     const env = packet.env_lock || {};
     const toolchainLock = env.toolchain ?? null;
     const findingDetails = verdict.findings.map((finding) => ({
@@ -422,8 +500,11 @@ function makeEntry(packet, verdict, storedHash) {
     return {
         project: packet.project,
         task_id: packet.task_id,
+        packet_path: paths.packet,
+        verdict_path: paths.verdict,
         diff_sha256: packet.diff_sha256,
         base_tree: packet.base_tree ?? null,
+        merge_base: packet.merge_base ?? null,
         head_sha: packet.head_sha ?? null,
         head_tree: packet.head_tree ?? null,
         model: verdict.model,
@@ -445,6 +526,13 @@ function makeEntry(packet, verdict, storedHash) {
         package_lock_sha: env.package_lock_sha ?? null,
         corpus_version: env.corpus_version ?? null,
         brief_sha: packet.brief?.sha256 ?? null,
+        gate: packet.gate ?? null,
+        gate_sha: packet.gate ? sha256(canonical(packet.gate)) : null,
+        gate_result: packet.gate?.result ?? null,
+        test_exit_code: packet.test?.exit_code ?? null,
+        test_passed: packet.test?.passed ?? null,
+        test_log_sha256: packet.test?.log_sha256 ?? null,
+        test_log_path: packet.test?.log_path ?? null,
         freeze_mode: packet.freeze_mode ?? null,
         signed_at: verdict.signed_at || new Date().toISOString(),
     };
@@ -486,7 +574,10 @@ if (command === 'append') {
     if (!storedHash) fail('packet has no packet_hash');
     if (packetHash(packet) !== storedHash) fail('packet_hash does not match packet content');
     validate(packet, verdict, storedHash);
-    const entry = makeEntry(packet, verdict, storedHash);
+    const entry = makeEntry(packet, verdict, storedHash, {
+        packet: path.resolve(values.packet),
+        verdict: path.resolve(values.verdict),
+    });
     const file = values.file ? path.resolve(values.file) : defaultLedgerFile();
     appendEntry(file, entry);
 } else if (command === 'query') {
