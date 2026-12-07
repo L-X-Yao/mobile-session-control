@@ -280,7 +280,8 @@ function openFreeze(file, supersede, approvedBy, reason) {
         fail('packet branch is not the current branch');
     }
     const existing = readFreeze();
-    if (existing?.active) {
+    const wasActive = existing?.active === true;
+    if (wasActive) {
         if (existing.packet_hash === packet.packet_hash) {
             process.stdout.write('already frozen\n');
             return;
@@ -299,15 +300,15 @@ function openFreeze(file, supersede, approvedBy, reason) {
         created_at: new Date().toISOString(),
         closed_at: null,
         close_reason: null,
-        superseded_from: existing?.packet_hash ?? null,
-        approved_by: existing?.active ? approvedBy : null,
-        approval_reason: existing?.active ? reason : null,
+        superseded_from: wasActive ? existing.packet_hash : null,
+        approved_by: wasActive ? approvedBy : null,
+        approval_reason: wasActive ? reason : null,
     };
     writePrivate(freezeFile(), freeze);
     appendHistory({
         schema: 'review-freeze-history/1',
         at: freeze.created_at,
-        action: existing?.active ? 'supersede' : 'open',
+        action: wasActive ? 'supersede' : 'open',
         task_id: freeze.task_id,
         packet_hash: freeze.packet_hash,
         superseded_from: freeze.superseded_from,
