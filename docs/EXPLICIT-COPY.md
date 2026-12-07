@@ -8,6 +8,7 @@ stay untouched; real-provider managed-task copy remains `NO_DATA`.
 ```sh
 node packages/cli/src/managed/cli.mjs copy <taskId|name> \
   [--name <name>] [--prompt <text>]
+node packages/cli/src/managed/cli.mjs cleanup <taskId>
 ```
 
 The source must have a known native session ID. The command loads the source
@@ -32,6 +33,16 @@ The new task starts with the source session ID plus `--fork-session`; Claude
 Code is expected to create a new native session ID. The source can remain
 running. `msc stop` and `msc attach` address the new task independently.
 
+If the post-start task snapshot cannot be written and the automatic stop also
+fails, the CLI writes a mode-0600 cleanup record at
+`<stateHome>/cleanup/<taskId>.json`. The record includes `shortId`, `profileId`,
+`configDir`, `cwd`, `home`, `stopped: false`, the failure code and a timestamp.
+`msc cleanup <taskId>` reads that record, sets `CLAUDE_CONFIG_DIR` to the
+recorded managed directory, and runs `claude stop <shortId>` with the recorded
+HOME and cwd. It marks the record `stopped: true` only after the stop succeeds.
+A bare `claude stop` is not sufficient because background agents are scoped by
+`CLAUDE_CONFIG_DIR`.
+
 ## Fail-closed cases
 
 | Code | Meaning |
@@ -45,14 +56,19 @@ running. `msc stop` and `msc attach` address the new task independently.
 | `BACKGROUND_START_FAILED` | Claude did not start the forked background task |
 | `START_PERSIST_FAILED` | The task snapshot could not be written after start; the new native task was stopped |
 | `START_PERSIST_FAILED_UNSTOPPED` | The task snapshot could not be written after start and the new native task could not be stopped |
+| `MSC_CLEANUP_NOT_FOUND` / `MSC_CLEANUP_RECORD_INVALID` | No usable cleanup record |
+| `MSC_CLEANUP_STOP_FAILED` | The cleanup record was valid but `claude stop` failed |
+| `MSC_CLEANUP_RECORD_UPDATE_FAILED` | The stop succeeded but the record could not be marked stopped |
 
 A failed start leaves a `failed` task root with `copyOf`; it does not modify the
 source task or transcript. If the post-start snapshot write fails, the copy
 command stops the just-started native short ID before reporting the failure. If
-that stop also fails, the CLI prints `cleanup: claude stop <shortId>` and writes
-a mode-0600 record to `<stateHome>/cleanup/<taskId>.json` with `stopped: false`.
-The `START_PERSIST_FAILED_UNSTOPPED` code identifies the cleanup gap even if the
-task root itself is unreadable.
+that stop also fails, the CLI prints `cleanup: msc cleanup <taskId>` and writes
+the cleanup record with `stopped: false`. If the record cannot be written, the
+fallback line carries the task ID, short ID and managed config directory; the
+cleanup path rejects symlinked directories and records instead of following
+them. The `START_PERSIST_FAILED_UNSTOPPED` code identifies the cleanup gap even
+if the task root itself is unreadable.
 
 ## Boundaries
 

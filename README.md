@@ -105,6 +105,7 @@ npm run review:packet -- --with-tests
 npm run hooks:install
 npm run msc -- attach <taskId|name>
 npm run msc -- copy <taskId|name>
+npm run msc -- cleanup <taskId>
 npm run msc -- audit export --format json
 npm run revoke:device -- --state-file <absolute>
 npm run restore:drill -- --backup <absolute.tgz>

@@ -33,6 +33,7 @@ function setup(t, {
     help = '--bg attach agents logs stop --fork-session --resume',
     startExit = 0,
     sabotageTaskFile = false,
+    sabotageCleanupFile = false,
     stopExit = 0,
 } = {}) {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'msc-copy-'));
@@ -84,7 +85,10 @@ function setup(t, {
 
     const argsFile = path.join(tmp, 'args.txt');
     const stopFile = path.join(tmp, 'stop-args.txt');
+    const cleanupSentinel = path.join(tmp, 'cleanup-sentinel');
+    fs.writeFileSync(cleanupSentinel, 'sentinel\n', { mode: 0o600 });
     const sabotage = sabotageTaskFile ? '1' : '0';
+    const sabotageCleanup = sabotageCleanupFile ? '1' : '0';
     const fake = path.join(tmp, 'claude');
     fs.writeFileSync(fake, `#!/bin/sh
 if [ "$1" = "--version" ]; then printf '2.1.337 (Claude Code)\\n'; exit 0; fi
@@ -92,6 +96,13 @@ if [ "$1" = "--help" ]; then printf '%s\\n' '${help}'; exit 0; fi
 if [ "$1" = "--bg" ]; then
   printf '%s\\n' "$@" > '${argsFile}'
   if [ '${sabotage}' = '1' ]; then rm -f "$TMPDIR/../task.json"; mkdir "$TMPDIR/../task.json"; fi
+  if [ '${sabotageCleanup}' = '1' ]; then
+    task_dir=$(dirname "$TMPDIR")
+    task_id=$(basename "$task_dir")
+    state_home=$(dirname "$(dirname "$task_dir")")
+    mkdir -p "$state_home/cleanup"
+    ln -sf '${cleanupSentinel}' "$state_home/cleanup/$task_id.json"
+  fi
   printf '%s\\n' 'backgrounded · cafe1234 · msc-copy'
   exit ${startExit}
 fi
@@ -107,7 +118,7 @@ exit 1
     };
     return {
         tmp, stateHome, home, config, cwd, profiles, sourceId, source, sourceTask,
-        transcript, argsFile, stopFile, fake, env,
+        transcript, argsFile, stopFile, cleanupSentinel, fake, env,
     };
 }
 
@@ -226,10 +237,6 @@ test('an unstopped post-start snapshot failure is explicit', async (t) => {
     const fixture = setup(t, { sabotageTaskFile: true, stopExit: 1 });
     const result = await runCli(['copy', fixture.sourceId], fixture.env, fixture.tmp);
     assert.notEqual(result.status, 0);
-    assert.deepEqual(result.stderr.trim().split('\n'), [
-        'START_PERSIST_FAILED_UNSTOPPED',
-        'cleanup: claude stop cafe1234',
-    ]);
     assert.deepEqual(fs.readFileSync(fixture.stopFile, 'utf8').trim().split('\n'), [
         'stop', 'cafe1234',
     ]);
@@ -245,4 +252,83 @@ test('an unstopped post-start snapshot failure is explicit', async (t) => {
     assert.equal(cleanup.stopped, false);
     assert.equal(cleanup.code, 'START_PERSIST_FAILED_UNSTOPPED');
     assert.match(cleanup.taskId, /^tsk_[a-f0-9]{32}$/);
+    assert.equal(cleanup.profileId, 'deepseek');
+    assert.equal(cleanup.configDir, path.join(fixture.stateHome, 'claude-config', 'deepseek'));
+    assert.equal(cleanup.cwd, fixture.cwd);
+    assert.equal(cleanup.home, fixture.home);
+    assert.deepEqual(result.stderr.trim().split('\n'), [
+        'START_PERSIST_FAILED_UNSTOPPED',
+        `cleanup: msc cleanup ${cleanup.taskId}`,
+    ]);
+
+    const cleanupArgs = path.join(fixture.tmp, 'cleanup-args.txt');
+    const cleanupConfig = path.join(fixture.tmp, 'cleanup-config.txt');
+    const cleanupFake = path.join(fixture.tmp, 'claude-cleanup');
+    fs.writeFileSync(cleanupFake, `#!/bin/sh
+printf '%s\\n' "$CLAUDE_CONFIG_DIR" > '${cleanupConfig}'
+printf '%s\\n' "$@" > '${cleanupArgs}'
+exit 0
+`, { mode: 0o700 });
+    fs.chmodSync(cleanupFake, 0o700);
+    const cleanupEnv = { ...fixture.env, MSC_CLAUDE_PATH: cleanupFake };
+    const cleaned = await runCli(['cleanup', cleanup.taskId], cleanupEnv, fixture.tmp);
+    assert.equal(cleaned.status, 0, cleaned.stderr);
+    assert.deepEqual(JSON.parse(cleaned.stdout), {
+        taskId: cleanup.taskId,
+        shortId: 'cafe1234',
+        stopped: true,
+    });
+    assert.deepEqual(fs.readFileSync(cleanupArgs, 'utf8').trim().split('\n'), [
+        'stop', 'cafe1234',
+    ]);
+    assert.equal(fs.readFileSync(cleanupConfig, 'utf8').trim(), cleanup.configDir);
+    const updated = JSON.parse(fs.readFileSync(cleanupFile, 'utf8'));
+    assert.equal(updated.stopped, true);
+    assert.match(updated.stoppedAt, /^\d{4}-\d{2}-\d{2}T/);
+    const again = await runCli(['cleanup', cleanup.taskId], cleanupEnv, fixture.tmp);
+    assert.equal(again.status, 0, again.stderr);
+    assert.equal(JSON.parse(again.stdout).already, true);
+});
+
+test('cleanup record creation refuses a symlinked cleanup directory', async (t) => {
+    const fixture = setup(t, { sabotageTaskFile: true, stopExit: 1 });
+    const outside = path.join(fixture.tmp, 'outside-cleanup');
+    fs.mkdirSync(outside, { recursive: true, mode: 0o755 });
+    const cleanupLink = path.join(fixture.stateHome, 'cleanup');
+    fs.symlinkSync(outside, cleanupLink);
+    const result = await runCli(['copy', fixture.sourceId], fixture.env, fixture.tmp);
+    assert.notEqual(result.status, 0);
+    assert.deepEqual(result.stderr.trim().split('\n'), [
+        'START_PERSIST_FAILED_UNSTOPPED',
+        `cleanup: task ${fs.readdirSync(path.join(fixture.stateHome, 'tasks'))
+            .find((name) => name !== fixture.sourceId)} short cafe1234 config `
+        + path.join(fixture.stateHome, 'claude-config', 'deepseek'),
+    ]);
+    assert.equal(fs.lstatSync(cleanupLink).isSymbolicLink(), true);
+    assert.deepEqual(fs.readdirSync(outside), []);
+    assert.equal(listTaskRoots(fixture.stateHome).length, 1);
+});
+
+test('cleanup record creation refuses a symlinked record', async (t) => {
+    const fixture = setup(t, {
+        sabotageTaskFile: true,
+        sabotageCleanupFile: true,
+        stopExit: 1,
+    });
+    const sentinelBytes = fs.readFileSync(fixture.cleanupSentinel);
+    const result = await runCli(['copy', fixture.sourceId], fixture.env, fixture.tmp);
+    assert.notEqual(result.status, 0);
+    const cleanupDir = path.join(fixture.stateHome, 'cleanup');
+    const entries = fs.readdirSync(cleanupDir);
+    assert.equal(entries.length, 1);
+    const recordLink = path.join(cleanupDir, entries[0]);
+    assert.equal(fs.lstatSync(recordLink).isSymbolicLink(), true);
+    const taskId = path.basename(entries[0], '.json');
+    assert.deepEqual(result.stderr.trim().split('\n'), [
+        'START_PERSIST_FAILED_UNSTOPPED',
+        `cleanup: task ${taskId} short cafe1234 config `
+        + path.join(fixture.stateHome, 'claude-config', 'deepseek'),
+    ]);
+    assert.deepEqual(fs.readFileSync(fixture.cleanupSentinel), sentinelBytes);
+    assert.equal(listTaskRoots(fixture.stateHome).length, 1);
 });
