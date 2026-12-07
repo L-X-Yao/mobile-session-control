@@ -215,6 +215,8 @@ test('review freeze opens, blocks commits, and supersedes', () => {
 
         const reopened = runFreeze(dir, ['open', '--packet', packetFile]);
         assert.equal(reopened.status, 0, reopened.stderr);
+        const reopenedStatus = JSON.parse(runFreeze(dir, ['status']).stdout);
+        assert.equal(reopenedStatus.superseded_from, null);
         const same = runFreeze(dir, ['open', '--packet', packetFile]);
         assert.equal(same.status, 0);
         assert.match(same.stdout, /already frozen/);
@@ -239,6 +241,9 @@ test('review freeze opens, blocks commits, and supersedes', () => {
             '--approved-by', 'test-user', '--reason', 'test supersede',
         ]);
         assert.equal(superseded.status, 0, superseded.stderr);
+        const supersededStatus = JSON.parse(runFreeze(dir, ['status']).stdout);
+        assert.equal(supersededStatus.superseded_from, packet.packet_hash);
+        assert.equal(supersededStatus.approved_by, 'test-user');
         const closedSupersede = runFreeze(dir, [
             'close', '--supersede', '--approved-by', 'test-user',
             '--reason', 'close supersede',
