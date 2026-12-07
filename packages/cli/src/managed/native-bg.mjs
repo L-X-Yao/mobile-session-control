@@ -74,7 +74,13 @@ export function getClaudeVersion({ claudePath, env, cwd, run = defaultRun }) {
     return { text, major: Number(match[1]), minor: Number(match[2]), patch: Number(match[3]) };
 }
 
-export function assertClaudeCapabilities({ claudePath, env, cwd, run = defaultRun }) {
+export function assertClaudeCapabilities({
+    claudePath,
+    env,
+    cwd,
+    run = defaultRun,
+    extraCapabilities = [],
+}) {
     assertClaudePath(claudePath);
     const version = getClaudeVersion({ claudePath, env, cwd, run });
     const tooOld = version.major < 2
@@ -84,17 +90,27 @@ export function assertClaudeCapabilities({ claudePath, env, cwd, run = defaultRu
     const help = run(claudePath, ['--help'], { env, cwd, timeout: 10000 });
     if (help.status !== 0) fail('unsupported_claude_version');
     const text = `${help.stdout || ''}\n${help.stderr || ''}`;
-    for (const capability of ['--bg', 'attach', 'agents', 'logs', 'stop']) {
+    for (const capability of ['--bg', 'attach', 'agents', 'logs', 'stop', ...extraCapabilities]) {
         if (!text.includes(capability)) fail('unsupported_claude_version');
     }
     return version;
 }
 
-function startArgs({ name, model, settingsPath, prompt, resumeSessionId }) {
+function startArgs({
+    name,
+    model,
+    settingsPath,
+    prompt,
+    resumeSessionId,
+    forkSession = false,
+}) {
     if (typeof name !== 'string' || name.length === 0) fail('TASK_NAME_INVALID');
     if (typeof model !== 'string' || model.length === 0) fail('MODEL_INVALID');
     if (typeof settingsPath !== 'string' || !path.isAbsolute(settingsPath)) {
         fail('SETTINGS_PATH_NOT_ABSOLUTE');
+    }
+    if (forkSession && (resumeSessionId === null || resumeSessionId === undefined)) {
+        fail('FORK_REQUIRES_RESUME');
     }
     const args = [
         '--bg',
@@ -109,6 +125,7 @@ function startArgs({ name, model, settingsPath, prompt, resumeSessionId }) {
         }
         args.push('--resume', resumeSessionId);
     }
+    if (forkSession) args.push('--fork-session');
     if (typeof prompt === 'string' && prompt.length > 0) args.push(prompt);
     return args;
 }
@@ -122,11 +139,14 @@ export function startManagedTask({
     settingsPath,
     prompt,
     resumeSessionId = null,
+    forkSession = false,
     run = defaultRun,
     timeout = 45000,
 }) {
     assertClaudePath(claudePath);
-    const args = startArgs({ name, model, settingsPath, prompt, resumeSessionId });
+    const args = startArgs({
+        name, model, settingsPath, prompt, resumeSessionId, forkSession,
+    });
     const result = run(claudePath, args, { env, cwd, timeout });
     if (result.status !== 0) {
         const error = new Error('BACKGROUND_START_FAILED');
@@ -149,11 +169,14 @@ export function startManagedTaskAsync({
     settingsPath,
     prompt,
     resumeSessionId = null,
+    forkSession = false,
     timeout = 45000,
     spawnImpl = spawn,
 }) {
     assertClaudePath(claudePath);
-    const args = startArgs({ name, model, settingsPath, prompt, resumeSessionId });
+    const args = startArgs({
+        name, model, settingsPath, prompt, resumeSessionId, forkSession,
+    });
     return new Promise((resolve, reject) => {
         const child = spawnImpl(claudePath, args, {
             env, cwd, stdio: ['ignore', 'pipe', 'pipe'],

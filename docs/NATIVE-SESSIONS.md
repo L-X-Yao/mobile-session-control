@@ -63,7 +63,8 @@ shows that task as read-only; closing the terminal removes the presence file.
 This is the only terminal fallback: the Android and PWA clients do not embed a
 terminal emulator. Native sessions listed by takeover mode are separate from
 managed task roots; `msc attach` operates on a managed task root with a native
-background short ID.
+background short ID. To create a parallel managed task without changing the
+source, use `msc copy <taskId|name>`; see `docs/EXPLICIT-COPY.md`.
 
 ## Durable service mode
 

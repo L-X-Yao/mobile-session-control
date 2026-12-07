@@ -242,6 +242,58 @@ test('startManagedTask passes an explicit resume session', () => {
     assert.equal(calls[0].args[10], '11111111-2222-4333-8444-555555555555');
 });
 
+test('startManagedTask requires resume for an explicit fork', () => {
+    const calls = [];
+    const run = (claudePath, args, options) => {
+        calls.push({ args, options });
+        return { status: 0, stdout: 'backgrounded · deadbeef · msc-copy\n', stderr: '' };
+    };
+    startManagedTask({
+        claudePath: process.execPath,
+        env: {},
+        cwd: '/tmp/work',
+        name: 'msc-copy',
+        model: 'm',
+        settingsPath: '/tmp/settings.json',
+        resumeSessionId: '11111111-2222-4333-8444-555555555555',
+        forkSession: true,
+        prompt: 'continue',
+        run,
+    });
+    assert.deepEqual(calls[0].args.slice(-4), [
+        '--resume', '11111111-2222-4333-8444-555555555555',
+        '--fork-session', 'continue',
+    ]);
+    assert.throws(() => startManagedTask({
+        claudePath: process.execPath,
+        env: {},
+        cwd: '/tmp/work',
+        name: 'msc-copy',
+        model: 'm',
+        settingsPath: '/tmp/settings.json',
+        forkSession: true,
+        run,
+    }), /FORK_REQUIRES_RESUME/);
+});
+
+test('fork capability is checked only when requested', () => {
+    const capabilityRun = (help) => (claudePath, args) => {
+        if (args[0] === '--version') return { status: 0, stdout: '2.1.332\n', stderr: '' };
+        if (args[0] === '--help') return { status: 0, stdout: help, stderr: '' };
+        return { status: 0, stdout: '', stderr: '' };
+    };
+    const base = { claudePath: process.execPath, env: {}, cwd: '/tmp/work' };
+    const help = '--bg attach agents logs stop';
+    assert.doesNotThrow(() => assertClaudeCapabilities({ ...base, run: capabilityRun(help) }));
+    assert.throws(() => assertClaudeCapabilities({
+        ...base, run: capabilityRun(help), extraCapabilities: ['--fork-session'],
+    }), /unsupported_claude_version/);
+    assert.doesNotThrow(() => assertClaudeCapabilities({
+        ...base, run: capabilityRun(`${help} --fork-session`),
+        extraCapabilities: ['--fork-session'],
+    }));
+});
+
 test('stopManagedTask rejects a bad short id and reports a failed stop', () => {
     assert.throws(() => stopManagedTask({
         claudePath: '/usr/bin/claude',
