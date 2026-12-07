@@ -159,6 +159,7 @@ function printTask(task, extra = {}) {
         shortId: task.native?.shortId ?? null,
         relaySessionId: task.relay?.sessionId ?? null,
         ...(task.routing ? { routing: task.routing } : {}),
+        ...(task.copyOf ? { copyOf: task.copyOf } : {}),
         ...extra,
     };
     process.stdout.write(`${JSON.stringify(row)}\n`);
@@ -251,6 +252,90 @@ function commandStart(stateHome, options) {
         task.state = 'failed';
         task.reasonCode = error.code || 'BACKGROUND_START_FAILED';
         task.reasonMessage = 'claude --bg failed';
+        writeTask(paths.taskFile, task);
+        throw error;
+    }
+}
+
+function commandCopy(stateHome, options, positional) {
+    const sourceRef = positional[0];
+    if (!sourceRef) fail('MSC_COPY_USAGE');
+    const source = findTask(stateHome, sourceRef);
+    const sourceSessionId = source.task.native?.sessionId;
+    if (typeof sourceSessionId !== 'string' || sourceSessionId.length === 0) {
+        fail('MSC_COPY_SESSION_MISSING');
+    }
+    if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(sourceSessionId)) {
+        fail('MSC_COPY_SESSION_INVALID');
+    }
+    const profiles = loadProfiles(source.task.profileConfigPath, process.env.HOME);
+    const profile = profiles.find((item) => item.id === source.task.profileId);
+    if (!profile) fail('MSC_PROFILE_NOT_FOUND');
+    if (!isTrustedCwd(stateHome, profile.id, source.task.cwd)) {
+        fail('MSC_CWD_NOT_TRUSTED');
+    }
+    const claudePath = resolveClaudePath();
+    try {
+        assertClaudeCapabilities({
+            claudePath,
+            env: process.env,
+            cwd: source.task.cwd,
+            extraCapabilities: ['--fork-session'],
+        });
+    } catch (error) {
+        if (['unsupported_claude_version', 'CLAUDE_VERSION_FAILED', 'CLAUDE_VERSION_INVALID']
+            .includes(error.code)) {
+            fail('unsupported_claude_version');
+        }
+        throw error;
+    }
+    const name = options.name || newTaskName('copy');
+    const taskId = newTaskId();
+    const { paths, task } = createTaskRoot({
+        stateHome,
+        taskId,
+        name,
+        cwd: source.task.cwd,
+        profileId: source.task.profileId,
+        model: source.task.model,
+        profileConfigPath: source.task.profileConfigPath,
+    });
+    task.copyOf = {
+        taskId: source.task.taskId,
+        sessionId: sourceSessionId,
+    };
+    if (source.task.routing) {
+        task.routing = { ...source.task.routing };
+    }
+    writeTask(paths.taskFile, task);
+    const env = routingEnv(
+        source.task.routing ?? {},
+        managedEnv({ stateHome, profile, taskRoot: paths }),
+    );
+    try {
+        const started = startManagedTask({
+            claudePath,
+            env,
+            cwd: source.task.cwd,
+            name,
+            model: source.task.model,
+            settingsPath: paths.hookSettings,
+            prompt: options.prompt,
+            resumeSessionId: sourceSessionId,
+            forkSession: true,
+        });
+        task.native = {
+            shortId: started.shortId,
+            sessionId: null,
+            pid: null,
+        };
+        task.state = 'starting';
+        writeTask(paths.taskFile, task);
+        printTask(task, { attach: `msc attach ${task.taskId}` });
+    } catch (error) {
+        task.state = 'failed';
+        task.reasonCode = error.code || 'BACKGROUND_START_FAILED';
+        task.reasonMessage = 'claude --bg --fork-session failed';
         writeTask(paths.taskFile, task);
         throw error;
     }
@@ -598,12 +683,13 @@ function commandAudit(stateHome, positional, options) {
 }
 
 function usage() {
-    process.stdout.write(`msc <start|trust|list|inbox|decide|stop|attach|group|audit> [options]
+    process.stdout.write(`msc <start|trust|copy|list|inbox|decide|stop|attach|group|audit> [options]
 
 start   --profiles <file> --profile <id> [--model <model>|--alias <alias>]
         [--subagent-model <model>] [--context-suffix <[suffix]>]
         [--name <name>] [--cwd <path>] [--resume <sessionId>] [--prompt <text>]
 trust   --profiles <file> --profile <id> [--cwd <path>]
+copy    <taskId|name> [--name <name>] [--prompt <text>]
 list    [--json]
 inbox   [--json]
 decide  <requestId> <allow|deny>
@@ -621,6 +707,8 @@ audit export [--format json|md] [--out <absolute>] [--events <absolute>]
 
 Managed tasks keep running when the terminal closes. Starting with a prompt
 sends a model request; use a fake provider unless a real run was approved.
+copy requires a source with a known native session and starts a new task with
+a forked session ID; the source task root and transcript are not modified.
 Group create/add/pause/resume/close/rotate are local computer actions.
 `);
 }
@@ -635,6 +723,7 @@ async function main() {
     }
     if (command === 'start') return commandStart(stateHome, options);
     if (command === 'trust') return commandTrust(stateHome, options);
+    if (command === 'copy') return commandCopy(stateHome, options, positional);
     if (command === 'list') return commandList(stateHome, options);
     if (command === 'inbox') return commandInbox(stateHome, options);
     if (command === 'decide') return commandDecide(stateHome, positional);
