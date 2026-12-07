@@ -40,6 +40,28 @@ function fail(code) {
     throw error;
 }
 
+function writeCopyCleanup(stateHome, { taskId, shortId, code }) {
+    const dir = path.join(stateHome, 'cleanup');
+    const file = path.join(dir, `${taskId}.json`);
+    try {
+        fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+        fs.chmodSync(dir, 0o700);
+        const record = {
+            version: 1,
+            action: 'copy-start-cleanup',
+            taskId,
+            shortId,
+            stopped: false,
+            code,
+            at: new Date().toISOString(),
+        };
+        fs.writeFileSync(file, `${JSON.stringify(record, null, 2)}\n`, { mode: 0o600 });
+        fs.chmodSync(file, 0o600);
+    } catch {
+        // stderr still names the shortId when the cleanup record cannot persist.
+    }
+}
+
 function parseArgs(argv) {
     const options = {};
     const positional = [];
@@ -369,11 +391,19 @@ function commandCopy(stateHome, options, positional) {
         try {
             writeTask(paths.taskFile, task);
         } catch {
-            // The task root is unreadable; the thrown code is the only record.
+            // The task root is unreadable; the error and cleanup record remain.
+        }
+        if (!stopped) {
+            writeCopyCleanup(stateHome, {
+                taskId: task.taskId,
+                shortId: started.shortId,
+                code: task.reasonCode,
+            });
         }
         const failure = new Error(task.reasonCode);
         failure.code = task.reasonCode;
         failure.stopped = stopped;
+        failure.cleanup = !stopped;
         failure.shortId = started.shortId;
         throw failure;
     }
@@ -775,5 +805,8 @@ async function main() {
 
 main().catch((error) => {
     process.stderr.write(`${error.code || error.message}\n`);
+    if (error.cleanup === true && typeof error.shortId === 'string' && error.shortId.length > 0) {
+        process.stderr.write(`cleanup: claude stop ${error.shortId}\n`);
+    }
     process.exitCode = 1;
 });

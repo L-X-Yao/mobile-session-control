@@ -49,8 +49,10 @@ running. `msc stop` and `msc attach` address the new task independently.
 A failed start leaves a `failed` task root with `copyOf`; it does not modify the
 source task or transcript. If the post-start snapshot write fails, the copy
 command stops the just-started native short ID before reporting the failure. If
-that stop also fails, the `START_PERSIST_FAILED_UNSTOPPED` code explicitly
-reports the cleanup gap.
+that stop also fails, the CLI prints `cleanup: claude stop <shortId>` and writes
+a mode-0600 record to `<stateHome>/cleanup/<taskId>.json` with `stopped: false`.
+The `START_PERSIST_FAILED_UNSTOPPED` code identifies the cleanup gap even if the
+task root itself is unreadable.
 
 ## Boundaries
 

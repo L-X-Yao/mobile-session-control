@@ -218,6 +218,7 @@ test('a post-start snapshot failure stops the new native task', async (t) => {
         'stop', 'cafe1234',
     ]);
     assert.equal(listTaskRoots(fixture.stateHome).length, 1);
+    assert.equal(fs.existsSync(path.join(fixture.stateHome, 'cleanup')), false);
     assert.deepEqual(fs.readFileSync(fixture.source.paths.taskFile), sourceBytes);
 });
 
@@ -225,9 +226,23 @@ test('an unstopped post-start snapshot failure is explicit', async (t) => {
     const fixture = setup(t, { sabotageTaskFile: true, stopExit: 1 });
     const result = await runCli(['copy', fixture.sourceId], fixture.env, fixture.tmp);
     assert.notEqual(result.status, 0);
-    assert.equal(result.stderr.trim(), 'START_PERSIST_FAILED_UNSTOPPED');
+    assert.deepEqual(result.stderr.trim().split('\n'), [
+        'START_PERSIST_FAILED_UNSTOPPED',
+        'cleanup: claude stop cafe1234',
+    ]);
     assert.deepEqual(fs.readFileSync(fixture.stopFile, 'utf8').trim().split('\n'), [
         'stop', 'cafe1234',
     ]);
     assert.equal(listTaskRoots(fixture.stateHome).length, 1);
+    const cleanupDir = path.join(fixture.stateHome, 'cleanup');
+    const cleanupFiles = fs.readdirSync(cleanupDir);
+    assert.equal(cleanupFiles.length, 1);
+    const cleanupFile = path.join(cleanupDir, cleanupFiles[0]);
+    assert.equal(fs.statSync(cleanupFile).mode & 0o777, 0o600);
+    const cleanup = JSON.parse(fs.readFileSync(cleanupFile, 'utf8'));
+    assert.equal(cleanup.action, 'copy-start-cleanup');
+    assert.equal(cleanup.shortId, 'cafe1234');
+    assert.equal(cleanup.stopped, false);
+    assert.equal(cleanup.code, 'START_PERSIST_FAILED_UNSTOPPED');
+    assert.match(cleanup.taskId, /^tsk_[a-f0-9]{32}$/);
 });
