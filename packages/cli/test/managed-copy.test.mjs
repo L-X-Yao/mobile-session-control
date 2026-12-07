@@ -28,7 +28,13 @@ function runCli(args, env, cwd) {
     });
 }
 
-function setup(t, { trust = true, help = '--bg attach agents logs stop --fork-session --resume', startExit = 0 } = {}) {
+function setup(t, {
+    trust = true,
+    help = '--bg attach agents logs stop --fork-session --resume',
+    startExit = 0,
+    sabotageTaskFile = false,
+    stopExit = 0,
+} = {}) {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'msc-copy-'));
     fs.chmodSync(tmp, 0o700);
     t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
@@ -77,11 +83,19 @@ function setup(t, { trust = true, help = '--bg attach agents logs stop --fork-se
     fs.writeFileSync(transcript, '{"type":"user","message":"source"}\n', { mode: 0o600 });
 
     const argsFile = path.join(tmp, 'args.txt');
+    const stopFile = path.join(tmp, 'stop-args.txt');
+    const sabotage = sabotageTaskFile ? '1' : '0';
     const fake = path.join(tmp, 'claude');
     fs.writeFileSync(fake, `#!/bin/sh
 if [ "$1" = "--version" ]; then printf '2.1.337 (Claude Code)\\n'; exit 0; fi
 if [ "$1" = "--help" ]; then printf '%s\\n' '${help}'; exit 0; fi
-if [ "$1" = "--bg" ]; then printf '%s\\n' "$@" > '${argsFile}'; printf '%s\\n' 'backgrounded · cafe1234 · msc-copy'; exit ${startExit}; fi
+if [ "$1" = "--bg" ]; then
+  printf '%s\\n' "$@" > '${argsFile}'
+  if [ '${sabotage}' = '1' ]; then rm -f "$TMPDIR/../task.json"; mkdir "$TMPDIR/../task.json"; fi
+  printf '%s\\n' 'backgrounded · cafe1234 · msc-copy'
+  exit ${startExit}
+fi
+if [ "$1" = "stop" ]; then printf '%s\\n' "$@" > '${stopFile}'; exit ${stopExit}; fi
 exit 1
 `, { mode: 0o700 });
     fs.chmodSync(fake, 0o700);
@@ -93,7 +107,7 @@ exit 1
     };
     return {
         tmp, stateHome, home, config, cwd, profiles, sourceId, source, sourceTask,
-        transcript, argsFile, fake, env,
+        transcript, argsFile, stopFile, fake, env,
     };
 }
 
@@ -192,4 +206,28 @@ test('a failed copy records a failed task without touching the source', async (t
     assert.equal(copied.reasonCode, 'BACKGROUND_START_FAILED');
     assert.equal(copied.native.shortId, null);
     assert.deepEqual(fs.readFileSync(fixture.source.paths.taskFile), sourceBytes);
+});
+
+test('a post-start snapshot failure stops the new native task', async (t) => {
+    const fixture = setup(t, { sabotageTaskFile: true });
+    const sourceBytes = fs.readFileSync(fixture.source.paths.taskFile);
+    const result = await runCli(['copy', fixture.sourceId], fixture.env, fixture.tmp);
+    assert.notEqual(result.status, 0);
+    assert.equal(result.stderr.trim(), 'START_PERSIST_FAILED');
+    assert.deepEqual(fs.readFileSync(fixture.stopFile, 'utf8').trim().split('\n'), [
+        'stop', 'cafe1234',
+    ]);
+    assert.equal(listTaskRoots(fixture.stateHome).length, 1);
+    assert.deepEqual(fs.readFileSync(fixture.source.paths.taskFile), sourceBytes);
+});
+
+test('an unstopped post-start snapshot failure is explicit', async (t) => {
+    const fixture = setup(t, { sabotageTaskFile: true, stopExit: 1 });
+    const result = await runCli(['copy', fixture.sourceId], fixture.env, fixture.tmp);
+    assert.notEqual(result.status, 0);
+    assert.equal(result.stderr.trim(), 'START_PERSIST_FAILED_UNSTOPPED');
+    assert.deepEqual(fs.readFileSync(fixture.stopFile, 'utf8').trim().split('\n'), [
+        'stop', 'cafe1234',
+    ]);
+    assert.equal(listTaskRoots(fixture.stateHome).length, 1);
 });

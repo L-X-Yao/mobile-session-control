@@ -14,8 +14,9 @@ The source must have a known native session ID. The command loads the source
 task's profile and routing, checks that its cwd is still trusted, and requires
 the installed Claude Code help to advertise `--fork-session`.
 
-It creates a new private task root with its own hook token, hook settings,
-temporary directory and relay binding. The task carries:
+It creates a new private task root with its own hook token, hook settings and
+temporary directory; the service later gives it its own relay binding. The task
+carries:
 
 ```json
 "copyOf": {
@@ -42,9 +43,14 @@ running. `msc stop` and `msc attach` address the new task independently.
 | `MSC_CWD_NOT_TRUSTED` | Source cwd is no longer in the profile allowlist |
 | `unsupported_claude_version` | Claude Code lacks `--bg`/`--fork-session` support |
 | `BACKGROUND_START_FAILED` | Claude did not start the forked background task |
+| `START_PERSIST_FAILED` | The task snapshot could not be written after start; the new native task was stopped |
+| `START_PERSIST_FAILED_UNSTOPPED` | The task snapshot could not be written after start and the new native task could not be stopped |
 
 A failed start leaves a `failed` task root with `copyOf`; it does not modify the
-source task or transcript.
+source task or transcript. If the post-start snapshot write fails, the copy
+command stops the just-started native short ID before reporting the failure. If
+that stop also fails, the `START_PERSIST_FAILED_UNSTOPPED` code explicitly
+reports the cleanup gap.
 
 ## Boundaries
 

@@ -312,8 +312,9 @@ function commandCopy(stateHome, options, positional) {
         source.task.routing ?? {},
         managedEnv({ stateHome, profile, taskRoot: paths }),
     );
+    let started;
     try {
-        const started = startManagedTask({
+        started = startManagedTask({
             claudePath,
             env,
             cwd: source.task.cwd,
@@ -324,21 +325,59 @@ function commandCopy(stateHome, options, positional) {
             resumeSessionId: sourceSessionId,
             forkSession: true,
         });
-        task.native = {
-            shortId: started.shortId,
-            sessionId: null,
-            pid: null,
-        };
-        task.state = 'starting';
-        writeTask(paths.taskFile, task);
-        printTask(task, { attach: `msc attach ${task.taskId}` });
     } catch (error) {
         task.state = 'failed';
         task.reasonCode = error.code || 'BACKGROUND_START_FAILED';
         task.reasonMessage = 'claude --bg --fork-session failed';
-        writeTask(paths.taskFile, task);
+        try {
+            writeTask(paths.taskFile, task);
+        } catch {
+            // The start failed, so there is no native process to stop.
+        }
         throw error;
     }
+    task.native = {
+        shortId: started.shortId,
+        sessionId: null,
+        pid: null,
+    };
+    task.state = 'starting';
+    try {
+        writeTask(paths.taskFile, task);
+    } catch (error) {
+        // The native process is already running; if the task snapshot cannot
+        // be written, stop it so it cannot run untracked.
+        let stopped = false;
+        try {
+            stopManagedTask({
+                claudePath,
+                env,
+                cwd: source.task.cwd,
+                shortId: started.shortId,
+            });
+            stopped = true;
+        } catch {
+            // The explicit error code below reports that cleanup failed.
+        }
+        task.state = 'failed';
+        task.reasonCode = stopped
+            ? 'START_PERSIST_FAILED'
+            : 'START_PERSIST_FAILED_UNSTOPPED';
+        task.reasonMessage = stopped
+            ? 'task snapshot write failed after start; native task stopped'
+            : `task snapshot write failed after start; native task ${started.shortId} not stopped`;
+        try {
+            writeTask(paths.taskFile, task);
+        } catch {
+            // The task root is unreadable; the thrown code is the only record.
+        }
+        const failure = new Error(task.reasonCode);
+        failure.code = task.reasonCode;
+        failure.stopped = stopped;
+        failure.shortId = started.shortId;
+        throw failure;
+    }
+    printTask(task, { attach: `msc attach ${task.taskId}` });
 }
 
 function commandTrust(stateHome, options) {
